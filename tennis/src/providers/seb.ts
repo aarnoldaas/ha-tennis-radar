@@ -1,5 +1,33 @@
-import type { ICourtProvider, TimeSlot, Booking } from './types.js';
+import type { ICourtProvider, TimeSlot, Booking, CourtInfo, DetailedAvailability } from './types.js';
 import { normalizeSebPlaces } from './seb-places.js';
+import { mapLimit } from '../utils/concurrency.js';
+
+/** SEB answers one date in ~1 s but eight dates in ~4 s (measured from book.sebarena.lt). */
+export const SEB_PARALLEL_DATES = 4;
+
+export interface SebQuote {
+  durationMinutes: number;
+  priceEur: number;
+  listPriceEur: number;
+}
+
+export interface SebCart {
+  code: string;
+  expiresAt: string;      // venue wall-clock "YYYY-MM-DD HH:mm:ss"
+  serverNow: string;      // venue wall-clock at SEB
+  expiresInSeconds: number;
+  totalEur: number;
+  rows: { courtId: string; from: string; till: string; priceEur: number }[];
+}
+
+export interface SebCredit {
+  availableEur: number;
+  heldEur: number;
+}
+
+const toMinutes = (time: string) => { const [h, m] = time.split(':').map(Number); return h * 60 + m; };
+const fromMinutes = (value: number) => `${String(Math.floor(value / 60)).padStart(2, '0')}:${String(value % 60).padStart(2, '0')}`;
+const wallClockSeconds = (value: string) => Date.parse(`${value.replace(' ', 'T')}Z`) / 1000;
 
 export class SebProvider implements ICourtProvider {
   readonly name = 'SEB Arena';
@@ -9,7 +37,8 @@ export class SebProvider implements ICourtProvider {
   private readonly places: number[];
   private readonly sessionToken: string;
 
-  constructor(sessionToken: string, places?: number[], private readonly batchDelayMs = 0) {
+  /** Availability is fetched one date per request, up to SEB_PARALLEL_DATES at a time. */
+  constructor(sessionToken: string, places?: number[]) {
     this.sessionToken = sessionToken;
     this.places = normalizeSebPlaces(places);
   }
@@ -22,13 +51,21 @@ export class SebProvider implements ICourtProvider {
     });
     if (!response.ok) throw new Error(`SEB cart API returned HTTP ${response.status}`);
     const result = await response.json() as any;
-    if (result?.status !== 'success') throw new Error('SEB cart API rejected the request');
+    if (result?.status !== 'success') {
+      const reason = typeof result?.data?.message === 'string' ? `: ${result.data.message}` : '';
+      throw new Error(`SEB cart API rejected the request${reason}`);
+    }
     return result.data;
   }
 
-  async addToCart(slot: TimeSlot, onCartCreated: (code: string) => void): Promise<{ cartCode: string; warning?: string }> {
+  private async requireUser(): Promise<string> {
     const user = await this.cartRequest('/v1/checkToken', 'POST', {session_token: this.sessionToken});
-    if (!user?.subject) throw new Error('SEB session expired — update the session token');
+    if (!user?.subject) throw new Error('SEB session expired — update the session token in Settings');
+    return String(user.subject);
+  }
+
+  async addToCart(slot: TimeSlot, onCartCreated: (code: string) => void): Promise<{ cartCode: string; warning?: string }> {
+    const subject = await this.requireUser();
     const cart = await this.cartRequest('/v2/basic-carts', 'POST', {sellPoint: String(this.salePoint)});
     if (typeof cart?.code !== 'string' || !cart.code) throw new Error('SEB did not return a cart code');
     // Save before the mutation: an HTTP timeout can leave the court in this cart.
@@ -39,7 +76,7 @@ export class SebProvider implements ICourtProvider {
       date: slot.date,
       time: `${slot.startTime}:00`,
       durationMins: String(slot.durationMinutes),
-      clientID: String(user.subject),
+      clientID: subject,
     });
     try {
       await this.cartRequest(`${path}/resume`, 'PUT');
@@ -49,17 +86,39 @@ export class SebProvider implements ICourtProvider {
     }
   }
 
-  /** Pay only an exact, single-court cart. The caller persists the attempt before POST. */
-  async checkoutWithCredit(code: string, slot: TimeSlot, maxPriceEur: number, beforePayment: (amount: number) => void): Promise<number> {
-    if (!Number.isFinite(maxPriceEur) || maxPriceEur <= 0 || maxPriceEur > 100) throw new Error('Invalid payment limit');
-    const user = await this.cartRequest('/v1/checkToken', 'POST', {session_token: this.sessionToken});
-    if (!user?.subject) throw new Error('SEB session expired — update the session token');
+  async getCart(code: string): Promise<SebCart> {
     const cart = await this.cartRequest(`/v2/carts/${encodeURIComponent(code)}`);
-    const rows = cart?.inside?.court_reservations;
-    const row = Array.isArray(rows) && rows.length === 1 ? rows[0] : undefined;
-    if (!row || String(row.service_id) !== slot.courtId || String(row.client_id) !== String(user.subject)
-      || row.from !== `${slot.date} ${slot.startTime}:00` || row.till !== `${slot.date} ${slot.endTime}:00`
-      || Number(row.quantity) !== 1) throw new Error('Cart does not match the selected court, time and account');
+    const rows = Array.isArray(cart?.inside?.court_reservations) ? cart.inside.court_reservations : [];
+    const expiresAt = String(cart?.status?.expiration ?? '');
+    const serverNow = String(cart?.system?.current_date_time ?? '');
+    return {
+      code,
+      expiresAt,
+      serverNow,
+      expiresInSeconds: expiresAt && serverNow ? Math.max(0, wallClockSeconds(expiresAt) - wallClockSeconds(serverNow)) : 0,
+      totalEur: Number(cart?.total?.total ?? NaN),
+      rows: rows.map((row: any) => ({courtId: String(row.service_id), from: String(row.from), till: String(row.till), priceEur: Number(row.price)})),
+    };
+  }
+
+  /**
+   * Pay only an exact cart for one court and time range. SEB may split a booking into
+   * several price-band rows (a 90-minute night booking is a 60 + 30 minute pair), so
+   * rows must be contiguous, for the same court and account, and cover the slot exactly.
+   * The caller persists the attempt in `beforePayment` before the charge is requested.
+   */
+  async checkoutWithCredit(code: string, slot: TimeSlot, maxPriceEur: number, beforePayment: (amount: number) => void): Promise<number> {
+    if (!Number.isFinite(maxPriceEur) || maxPriceEur <= 0 || maxPriceEur > 500) throw new Error('Invalid payment limit');
+    const subject = await this.requireUser();
+    const cart = await this.cartRequest(`/v2/carts/${encodeURIComponent(code)}`);
+    const rows = Array.isArray(cart?.inside?.court_reservations) ? [...cart.inside.court_reservations] : [];
+    rows.sort((a: any, b: any) => String(a.from).localeCompare(String(b.from)));
+    const contiguous = rows.every((row: any, index: number) => index === 0 || row.from === rows[index - 1].till);
+    if (!rows.length || !contiguous || rows.some((row: any) => String(row.service_id) !== slot.courtId
+      || String(row.client_id) !== subject || Number(row.quantity) !== 1)
+      || rows[0].from !== `${slot.date} ${slot.startTime}:00` || rows.at(-1).till !== `${slot.date} ${slot.endTime}:00`) {
+      throw new Error('Cart does not match the selected court, time and account');
+    }
     if (Object.entries(cart.inside).some(([key, value]) => key !== 'court_reservations' && (!Array.isArray(value) || value.length > 0))) {
       throw new Error('Cart contains additional items; automatic payment stopped');
     }
@@ -77,6 +136,38 @@ export class SebProvider implements ICourtProvider {
     const paid = await this.cartRequest(`/v2/carts/${encodeURIComponent(code)}/user_account_order`, 'POST', {session_token: this.sessionToken});
     if (paid !== true) throw new Error('SEB did not confirm payment');
     return amount;
+  }
+
+  /** Cancel one paid order line. SEB returns the money to account credit immediately. */
+  async cancelOrder(orderId: string): Promise<void> {
+    if (!/^\d+$/.test(orderId)) throw new Error('Invalid SEB order ID');
+    await this.cartRequest('/v1/cancelOrder', 'POST', {sessionToken: this.sessionToken, sabID: orderId});
+  }
+
+  async getCredit(): Promise<SebCredit> {
+    const data = await this.cartRequest(`/v1/credit?sessionToken=${encodeURIComponent(this.sessionToken)}`);
+    const available = Number(data?.availableBalance ?? data?.balance);
+    if (!Number.isFinite(available)) throw new Error('SEB returned an invalid credit balance');
+    return {availableEur: available, heldEur: Number(data?.restrictedcash ?? 0) || 0};
+  }
+
+  /** Exact prices for every bookable length starting at `startTime`. */
+  async quote(courtId: string, date: string, startTime: string): Promise<SebQuote[]> {
+    const response = await fetch('https://ws.tenisopasaulis.lt/api/v1/timeInfoBatch', {
+      method: 'POST',
+      signal: AbortSignal.timeout(20_000),
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({time: startTime, courts: [Number(courtId)], date, salePoint: this.salePoint, sessionToken: this.sessionToken}),
+    });
+    if (!response.ok) throw new Error(`SEB price API returned ${response.status}`);
+    const result = await response.json() as any;
+    if (!Array.isArray(result?.data)) throw new Error('SEB returned an invalid price response');
+    const court = result.data.find((entry: any) => String(entry.courtID) === courtId);
+    return (court?.aviableDurations ?? []).map((option: any) => ({
+      durationMinutes: Number(option.duration_min),
+      priceEur: Number(option.price_with_discount ?? option.price),
+      listPriceEur: Number(option.price),
+    })).filter((option: SebQuote) => option.durationMinutes > 0 && Number.isFinite(option.priceEur));
   }
 
   async getBookings(throughDate?: string): Promise<Booking[]> {
@@ -118,18 +209,15 @@ export class SebProvider implements ICourtProvider {
       const price = order.kaina;
       const surface = order.pv_pavadinimas ?? '';
 
-      const [sh, sm] = startTime.split(':').map(Number);
-      const [eh, em] = endTime.split(':').map(Number);
-      const durationMinutes = (eh * 60 + em) - (sh * 60 + sm);
-
       bookings.push({
         courtName: surface ? `${courtName} (${surface})` : courtName,
         date,
         startTime,
         endTime,
-        durationMinutes,
+        durationMinutes: toMinutes(endTime) - toMinutes(startTime),
         price: price != null ? `${price} €` : undefined,
         provider: 'SEB',
+        ...(order.sab_id != null ? {orderIds: [String(order.sab_id)]} : {}),
       });
     }
 
@@ -138,18 +226,14 @@ export class SebProvider implements ICourtProvider {
   }
 
   async getAvailability(dates: string[]): Promise<TimeSlot[]> {
-    // Sequential batches keep the long-horizon scan from flooding SEB.
-    const slots: TimeSlot[] = [];
-    for (let offset = 0; offset < dates.length; offset += 7) {
-      if (offset > 0 && this.batchDelayMs > 0) {
-        await new Promise(resolve => setTimeout(resolve, this.batchDelayMs));
-      }
-      slots.push(...await this.getAvailabilityBatch(dates.slice(offset, offset + 7)));
-    }
-    return slots;
+    return (await this.getAvailabilityDetailed(dates)).slots;
   }
 
-  private async getAvailabilityBatch(dates: string[]): Promise<TimeSlot[]> {
+  async getAvailabilityDetailed(dates: string[]): Promise<DetailedAvailability> {
+    return mergeDetailed(await mapLimit(dates, SEB_PARALLEL_DATES, date => this.fetchBatch([date])));
+  }
+
+  private async fetchBatch(dates: string[]): Promise<DetailedAvailability> {
     console.log(`[SEB] Fetching courts for ${dates.length} date(s): ${dates.join(', ')}, salePoint ${this.salePoint}, ${this.places.length} place(s)`);
 
     const response = await fetch('https://ws.tenisopasaulis.lt/api/v1/placeInfoBatch', {
@@ -161,6 +245,7 @@ export class SebProvider implements ICourtProvider {
         dates,
         salePoint: this.salePoint,
         sessionToken: this.sessionToken,
+        excludeInfoUrl: true,
       }),
     });
 
@@ -172,14 +257,15 @@ export class SebProvider implements ICourtProvider {
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     const result = await response.json() as any;
 
-    const slots = this.parseResponse(result);
-    console.log(`[SEB] Found ${slots.length} available slot(s) for ${dates.length} date(s)`);
-    return slots;
+    const parsed = this.parseResponse(result);
+    console.log(`[SEB] Found ${parsed.slots.length} available slot(s) for ${dates.length} date(s)`);
+    return parsed;
   }
 
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  private parseResponse(result: any): TimeSlot[] {
+  private parseResponse(result: any): DetailedAvailability {
     const slots: TimeSlot[] = [];
+    const courts = new Map<string, CourtInfo>();
 
     // Structure: { data: [ { place: N, data: [[ { courtID, courtName, date, timetable: { "HH:MM:SS": { from, to, status } } } ]] } ] }
     const places = result?.data;
@@ -197,6 +283,7 @@ export class SebProvider implements ICourtProvider {
           const courtId = String(court.courtID ?? '');
           const courtName = court.courtName ?? `Court ${courtId}`;
           const date = court.date ?? '';
+          if (!courts.has(courtId)) courts.set(courtId, {courtId, courtName, provider: 'SEB'});
 
           // Collect all 30-min entries sorted by time
           const entries: { from: string; to: string; status: TimeSlot['status'] }[] = [];
@@ -214,61 +301,33 @@ export class SebProvider implements ICourtProvider {
           // Merge consecutive free slots into continuous blocks
           let blockStart: string | null = null;
           let blockEnd: string | null = null;
-
-          for (const entry of entries) {
-            if (entry.status === 'available') {
-              if (blockStart === null) {
-                blockStart = entry.from;
-                blockEnd = entry.to;
-              } else if (entry.from === blockEnd) {
-                // Consecutive — extend the block
-                blockEnd = entry.to;
-              } else {
-                // Gap — flush previous block
-                slots.push({
-                  courtId, courtName, date,
-                  startTime: blockStart,
-                  endTime: blockEnd!,
-                  durationMinutes: this.diffMinutes(blockStart, blockEnd!),
-                  status: 'available',
-                  provider: 'SEB',
-                });
-                blockStart = entry.from;
-                blockEnd = entry.to;
-              }
-            } else {
-              // Non-free slot — flush any open block
-              if (blockStart !== null) {
-                slots.push({
-                  courtId, courtName, date,
-                  startTime: blockStart,
-                  endTime: blockEnd!,
-                  durationMinutes: this.diffMinutes(blockStart, blockEnd!),
-                  status: 'available',
-                  provider: 'SEB',
-                });
-                blockStart = null;
-                blockEnd = null;
-              }
-            }
-          }
-
-          // Flush last block
-          if (blockStart !== null) {
+          const flush = () => {
+            if (blockStart === null) return;
             slots.push({
               courtId, courtName, date,
               startTime: blockStart,
               endTime: blockEnd!,
-              durationMinutes: this.diffMinutes(blockStart, blockEnd!),
+              durationMinutes: toMinutes(blockEnd!) - toMinutes(blockStart),
               status: 'available',
               provider: 'SEB',
             });
+            blockStart = null;
+            blockEnd = null;
+          };
+
+          for (const entry of entries) {
+            if (entry.status !== 'available') { flush(); continue; }
+            if (blockStart !== null && entry.from === blockEnd) { blockEnd = entry.to; continue; }
+            flush();
+            blockStart = entry.from;
+            blockEnd = entry.to;
           }
+          flush();
         }
       }
     }
 
-    return slots;
+    return {courts: [...courts.values()], slots};
   }
 
   private mapStatus(s: unknown): TimeSlot['status'] {
@@ -277,10 +336,15 @@ export class SebProvider implements ICourtProvider {
     if (['blocked', 'maintenance', 'closed'].includes(str)) return 'blocked';
     return 'booked';
   }
+}
 
-  private diffMinutes(a: string, b: string): number {
-    const [ah, am] = a.split(':').map(Number);
-    const [bh, bm] = b.split(':').map(Number);
-    return (bh * 60 + bm) - (ah * 60 + am);
-  }
+export function mergeDetailed(results: DetailedAvailability[]): DetailedAvailability {
+  const courts = new Map<string, CourtInfo>();
+  for (const result of results) for (const court of result.courts) if (!courts.has(court.courtId)) courts.set(court.courtId, court);
+  return {courts: [...courts.values()], slots: results.flatMap(result => result.slots)};
+}
+
+/** End time `minutes` after `startTime`, as HH:mm. */
+export function addMinutes(startTime: string, minutes: number): string {
+  return fromMinutes(toMinutes(startTime) + minutes);
 }

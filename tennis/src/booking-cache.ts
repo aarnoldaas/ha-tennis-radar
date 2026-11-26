@@ -3,7 +3,7 @@ import type { Booking } from './providers/types.js';
 export const BOOKING_REFRESH_INTERVAL_MS = 60 * 60_000;
 type BookingResult = { bookings: Booking[]; errors: string[] };
 
-/** Shared by future scans, the bookings page, and reminders. Cache failures too
+/** Shared by the bookings page, Book a court actions and reminders. Cache failures too
  * so a provider outage cannot turn frequent consumers into repeated requests. */
 export class BookingCache {
   private cached: BookingResult | undefined;

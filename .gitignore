@@ -23,3 +23,6 @@ tennis/data/
 # OS
 .DS_Store
 Thumbs.db
+
+# Browser captures contain live session tokens
+*.har

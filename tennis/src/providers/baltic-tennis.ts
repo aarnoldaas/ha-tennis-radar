@@ -1,5 +1,17 @@
 import * as cheerio from 'cheerio';
-import type { ICourtProvider, TimeSlot, Booking } from './types.js';
+import type { ICourtProvider, TimeSlot, Booking, CourtInfo, DetailedAvailability } from './types.js';
+import { mapLimit } from '../utils/concurrency.js';
+
+/** Calendar pages are fetched per date; a few in parallel share one login session. */
+export const BT_PARALLEL_DATES = 3;
+
+export interface BtQuote { durationMinutes: number; priceEur: number }
+export interface BtCartItem { itemId: string; date: string; startTime: string; endTime: string; courtName: string; priceEur: number }
+export interface BtCart { items: BtCartItem[]; totalEur: number; shortfallEur: number; expiresInSeconds: number | null }
+
+const euros = (text: string) => { const m = text.replace(/\s/g, '').match(/(\d+(?:[.,]\d{1,2})?)/); return m ? Number(m[1].replace(',', '.')) : NaN; };
+const toMinutes = (time: string) => { const [h, m] = time.split(':').map(Number); return h * 60 + m; };
+const hhmm = (value: number) => `${String(Math.floor(value / 60)).padStart(2, '0')}:${String(value % 60).padStart(2, '0')}`;
 
 export class BalticTennisProvider implements ICourtProvider {
   readonly name = 'Baltic Tennis';
@@ -16,9 +28,11 @@ export class BalticTennisProvider implements ICourtProvider {
   ) {}
 
   async getAvailability(dates: string[]): Promise<TimeSlot[]> {
-    const allSlots: TimeSlot[] = [];
+    return (await this.getAvailabilityDetailed(dates)).slots;
+  }
 
-    for (const date of dates) {
+  async getAvailabilityDetailed(dates: string[]): Promise<DetailedAvailability> {
+    const days = await mapLimit(dates, BT_PARALLEL_DATES, async date => {
       // Format date: YYYY-M-DD (no zero-padded month)
       const [year, month, day] = date.split('-');
       const formattedDate = `${year}-${parseInt(month)}-${day}`;
@@ -26,12 +40,13 @@ export class BalticTennisProvider implements ICourtProvider {
       console.log(`[BalticTennis] Fetching courts for date ${date}`);
 
       const html = await this.fetchWithAuth(formattedDate, date);
-      const slots = this.parseHTML(html, date);
-      console.log(`[BalticTennis] Parsed ${slots.length} available slot(s) for date ${date}`);
-      allSlots.push(...slots);
-    }
-
-    return allSlots;
+      const parsed = this.parseCalendar(html, date);
+      console.log(`[BalticTennis] Parsed ${parsed.slots.length} available slot(s) for date ${date}`);
+      return parsed;
+    });
+    const courts = new Map<string, CourtInfo>();
+    for (const day of days) for (const court of day.courts) if (!courts.has(court.courtId)) courts.set(court.courtId, court);
+    return {courts: [...courts.values()], slots: days.flatMap(day => day.slots)};
   }
 
   async getBookings(): Promise<Booking[]> {
@@ -53,9 +68,138 @@ export class BalticTennisProvider implements ICourtProvider {
     // "2026 Kovo 31 d." -> "2026-03-31"
     const m = text.match(/(\d{4})\s+(\S+)\s+(\d{1,2})/);
     if (!m) return '';
-    const month = BalticTennisProvider.LT_MONTHS[m[2].toLowerCase()];
+    const token = m[2].toLowerCase().replace(/\.$/, '');
+    const month = BalticTennisProvider.LT_MONTHS[token]
+      ?? Object.entries(BalticTennisProvider.LT_MONTHS).find(([name]) => token.length >= 3 && name.startsWith(token))?.[1];
     if (!month) return '';
     return `${m[1]}-${month}-${m[3].padStart(2, '0')}`;
+  }
+
+  // ── Booking actions (recorded from savitarna.baltictennis.lt on 2026-11-26) ──────────
+
+  private static csrf(html: string): string {
+    const raw = html.match(/var\s+csrfToken\s*=\s*'([^']+)'/)?.[1];
+    if (!raw) throw new Error('Baltic Tennis page has no CSRF token; the site may have changed');
+    // The site writes the token as a JS string literal, e.g. '=' as \x3D; send what the browser would.
+    return raw.replace(/\\x([0-9a-fA-F]{2})|\\u([0-9a-fA-F]{4})|\\(.)/g, (_, hex, uni, ch) =>
+      hex ? String.fromCharCode(parseInt(hex, 16)) : uni ? String.fromCharCode(parseInt(uni, 16)) : ch);
+  }
+
+  /** Authenticated form POST used by the site's own scripts. A login redirect means the session expired. */
+  private async post(path: string, fields: Record<string, string>, html?: string): Promise<string> {
+    await this.login();
+    const page = html ?? await this.fetchAuthenticated('/reservation/cart');
+    const body = new URLSearchParams({...fields, YII_CSRF_TOKEN: BalticTennisProvider.csrf(page)});
+    const response = await this.request(path, {
+      method: 'POST',
+      headers: {'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8', 'X-Requested-With': 'XMLHttpRequest', Origin: 'https://savitarna.baltictennis.lt'},
+      body: body.toString(),
+    });
+    const location = response.headers.get('location') || '';
+    if (location.includes('/user/login')) { this.authenticated = false; throw new Error('Baltic Tennis session expired — try again'); }
+    if (!response.ok && ![302, 303].includes(response.status)) throw new Error(`Baltic Tennis HTTP ${response.status}`);
+    return (await response.text()).replace(/^\uFEFF/, '');
+  }
+
+  /** Prices for every bookable length at a start time (GET /ajax/getCourtDurationList). */
+  async quote(courtId: string, date: string, startTime: string): Promise<BtQuote[]> {
+    const id = courtId.replace(/^bt-/, '');
+    const text = await this.fetchAuthenticated(`/ajax/getCourtDurationList?iCourtId=${encodeURIComponent(id)}&sDate=${date}&sTime=${encodeURIComponent(startTime)}`);
+    let json: any;
+    try { json = JSON.parse(text.replace(/^\uFEFF/, '')); } catch { throw new Error('Baltic Tennis returned an invalid price response'); }
+    if (json?.status !== 200 || typeof json.sHtml !== 'string') throw new Error('Baltic Tennis has no bookable lengths at this time');
+    const $ = cheerio.load(json.sHtml);
+    return $('option').map((_, option) => ({durationMinutes: Number($(option).attr('value')), priceEur: euros($(option).text().split('-').slice(1).join('-'))})).get()
+      .filter(option => option.durationMinutes > 0 && Number.isFinite(option.priceEur));
+  }
+
+  async getCart(): Promise<BtCart> {
+    return this.parseCart(await this.fetchAuthenticated('/reservation/cart'));
+  }
+
+  private parseCart(html: string): BtCart {
+    const $ = cheerio.load(html);
+    const items: BtCartItem[] = [];
+    $('table tbody tr').each((_, row) => {
+      const cells = $(row).find('td');
+      const removeHref = $(row).find('a.remove, a[href*="/cart/remove/"]').attr('href') || '';
+      const itemId = removeHref.match(/\/cart\/remove\/(\d+)/)?.[1];
+      if (cells.length < 5 || !itemId) return;
+      const times = $(cells[1]).text().match(/(\d{1,2}:\d{2})\s*-\s*(\d{1,2}:\d{2})/);
+      const date = this.parseLithuanianDate($(cells[0]).text().trim());
+      if (!times || !date) return;
+      items.push({itemId, date, startTime: times[1].padStart(5, '0'), endTime: times[2].padStart(5, '0'), courtName: $(cells[3]).text().trim(), priceEur: euros($(cells[4]).text())});
+    });
+    const text = $('body').text().replace(/\s+/g, ' ');
+    const timer = text.match(/patvirtinti liko:\s*:?\s*(\d{1,2}):(\d{2})/i);
+    return {
+      items,
+      totalEur: euros(text.match(/Bendra suma\s*:\s*([\d.,]+)/i)?.[1] ?? 'x'),
+      shortfallEur: euros(text.match(/Balanse trūksta:\s*([\d.,]+)/i)?.[1] ?? '0'),
+      expiresInSeconds: timer ? Number(timer[1]) * 60 + Number(timer[2]) : null,
+    };
+  }
+
+  async getBalance(): Promise<number> {
+    const $ = cheerio.load(await this.fetchAuthenticated('/user/settings?orders'));
+    const balance = euros($('.account-balance-int').first().text());
+    if (!Number.isFinite(balance)) throw new Error('Baltic Tennis balance was not found on the page');
+    return balance;
+  }
+
+  /** Put one court in the account's cart (POST /reservation/PutIntoCart). The site prices it; no price is sent. */
+  async putIntoCart(courtId: string, date: string, startTime: string, durationMinutes: number): Promise<{cart: BtCart; item: BtCartItem}> {
+    const id = courtId.replace(/^bt-/, '');
+    const reply = await this.post('/reservation/PutIntoCart', {iCourtId: id, sDate: date, sStartTime: startTime, sDuration: String(durationMinutes), sPastaba: ''});
+    try {
+      const json = JSON.parse(reply);
+      if (json?.message === 'maximumReservationTimeExceeded') throw new Error('Baltic Tennis refused: maximum reservation time exceeded for this account');
+    } catch (error) { if (error instanceof Error && error.message.startsWith('Baltic Tennis refused')) throw error; }
+    const cart = await this.getCart();
+    const endTime = hhmm(toMinutes(startTime) + durationMinutes);
+    const item = cart.items.find(entry => entry.date === date && entry.startTime === startTime && entry.endTime === endTime);
+    if (!item) throw new Error('Baltic Tennis did not add the court to the cart; it may no longer be free');
+    return {cart, item};
+  }
+
+  async removeFromCart(itemId: string): Promise<void> {
+    if (!/^\d+$/.test(itemId)) throw new Error('Invalid Baltic Tennis cart item');
+    await this.post(`/cart/remove/${itemId}`, {cart: '1'});
+  }
+
+  /**
+   * Pay the cart from the account balance (POST /reservation/MakeReservation). That request pays
+   * everything in the cart, so the cart must hold exactly the expected court at the confirmed price.
+   */
+  async checkout(expected: {courtName: string; date: string; startTime: string; endTime: string}, confirmedTotalEur: number, beforePayment: () => void): Promise<{amountEur: number; balanceEur: number | null}> {
+    const html = await this.fetchAuthenticated('/reservation/cart');
+    const cart = this.parseCart(html);
+    const [item] = cart.items;
+    if (cart.items.length !== 1 || item.courtName !== expected.courtName || item.date !== expected.date
+      || item.startTime !== expected.startTime || item.endTime !== expected.endTime) {
+      throw new Error(cart.items.length > 1 ? 'The Baltic Tennis cart has other items; payment stopped so they are not paid too' : 'The Baltic Tennis cart does not match the selected court and time');
+    }
+    if (Math.round(cart.totalEur * 100) !== Math.round(confirmedTotalEur * 100) || Math.round(item.priceEur * 100) !== Math.round(confirmedTotalEur * 100)) {
+      throw new Error(`The cart total is €${cart.totalEur.toFixed(2)}, not the confirmed €${confirmedTotalEur.toFixed(2)}`);
+    }
+    if (cart.shortfallEur > 0) throw new Error(`Your Baltic Tennis balance is €${cart.shortfallEur.toFixed(2)} short; top up on the site first`);
+    beforePayment();
+    const reply = await this.post('/reservation/MakeReservation', {}, html);
+    let json: any;
+    try { json = JSON.parse(reply); } catch { throw new Error('Baltic Tennis returned an unreadable payment response'); }
+    if (json?.message !== true) throw new Error(json?.action === 'empty_cart' ? 'The Baltic Tennis cart was empty or expired' : 'Baltic Tennis did not confirm the payment');
+    const balance = euros(String(json.userBalance ?? ''));
+    return {amountEur: cart.totalEur, balanceEur: Number.isFinite(balance) ? balance : null};
+  }
+
+  /** Cancel a paid booking by its sale ID (POST /reservation/CancelReservation). Allowed until the site's cancellation deadline. */
+  async cancelBooking(saleId: string): Promise<void> {
+    if (!/^\d+$/.test(saleId)) throw new Error('Invalid Baltic Tennis booking ID');
+    const page = await this.fetchAuthenticated('/user/settings?orders');
+    const reply = await this.post('/reservation/CancelReservation', {iSaleId: saleId}, page);
+    let json: any;
+    try { json = JSON.parse(reply); } catch { throw new Error('Baltic Tennis returned an unreadable cancel response'); }
+    if (String(json?.message).toLowerCase() !== 'ok') throw new Error('Baltic Tennis refused the cancellation (it may be past the cancellation deadline)');
   }
 
   private parseBookingsHTML(html: string): Booking[] {
@@ -81,6 +225,8 @@ export class BalticTennisProvider implements ICourtProvider {
 
       const startTime = timeMatch[1].padStart(5, '0');
       const endTime = timeMatch[2].padStart(5, '0');
+      // The cancel control only appears while the booking can still be cancelled.
+      const saleId = $(row).find('[onclick*="CancelReservation("]').attr('onclick')?.match(/CancelReservation\((\d+)\)/)?.[1];
       const [sh, sm] = startTime.split(':').map(Number);
       const [eh, em] = endTime.split(':').map(Number);
       const durationMinutes = (eh * 60 + em) - (sh * 60 + sm);
@@ -93,6 +239,7 @@ export class BalticTennisProvider implements ICourtProvider {
         durationMinutes,
         price: price || undefined,
         provider: 'BT',
+        ...(saleId ? {orderIds: [saleId]} : {}),
       });
     });
 
@@ -189,6 +336,17 @@ export class BalticTennisProvider implements ICourtProvider {
       throw new Error('Baltic Tennis login failed — unexpected redirect or missing session');
     }
     this.authenticated = true;
+  }
+
+  private parseCalendar(html: string, date: string): DetailedAvailability {
+    const $ = cheerio.load(html);
+    const courts: CourtInfo[] = [];
+    $('table.rbt-table tbody tr').each((_, row) => {
+      const courtName = $(row).find('td').first().find('span').text().trim();
+      const courtId = $(row).find('a[data-court]').first().attr('data-court') || '';
+      if (courtName && courtId) courts.push({courtId: `bt-${courtId}`, courtName, provider: 'BT'});
+    });
+    return {courts, slots: this.parseHTML(html, date)};
   }
 
   private parseHTML(html: string, date: string): TimeSlot[] {

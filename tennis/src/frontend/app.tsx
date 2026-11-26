@@ -1,4 +1,3 @@
-import { scanDateBounds } from '../utils/scan-dates.js';
 import { useState, useEffect, useCallback, useMemo } from 'react';
 import { createRoot } from 'react-dom/client';
 import {
@@ -27,6 +26,8 @@ import {
 import '@mantine/core/styles.css';
 import './custom.css';
 import { SEB_PLACE_OPTIONS } from '../providers/seb-places.js';
+import { HoldsPanel, BookingsPanel } from './holds.js';
+import { ScanDatePicker } from './date-picker.js';
 
 const BASE = (window as any).INGRESS_PATH || '';
 
@@ -46,12 +47,10 @@ interface TimeSlot {
 interface Config {
   poll_interval_seconds: number;
   scan_dates: string[];
-  seb_future_weekdays: number[];
-  seb_future_interval_hours: number;
-  seb_future_months: number;
   preferred_start_time: string;
   preferred_end_time: string;
   preferred_duration_minutes: number;
+  auto_hold: boolean;
   notify_device: string;
   seb_enabled: boolean;
   seb_session_token: string;
@@ -60,17 +59,6 @@ interface Config {
   baltic_tennis_username: string;
   baltic_tennis_password: string;
   debug: boolean;
-}
-
-interface BookingItem {
-  courtName: string;
-  date: string;
-  startTime: string;
-  endTime: string;
-  durationMinutes: number;
-  price?: string;
-  status?: string;
-  provider: string;
 }
 
 // ════════════════════════════════════════════════════════════
@@ -97,12 +85,6 @@ async function saveConfig(config: Config): Promise<boolean> {
   const result = await res.json();
   if (!res.ok || !result.success) throw new Error(`Request failed (${res.status})`);
   return true;
-}
-
-async function fetchBookings() {
-  const res = await fetch(`${BASE}/api/bookings`);
-  if (!res.ok) throw new Error(`HTTP ${res.status}`);
-  return res.json();
 }
 
 async function resumeProviders(): Promise<boolean> {
@@ -238,7 +220,7 @@ function SlotTable({ slots, hasErrors = false }: { slots: TimeSlot[]; hasErrors?
   );
 }
 
-function CourtsPanel({ status, onSettings }: { status: any; onSettings: () => void }) {
+function CourtsPanel({ status, onSettings, onRefresh }: { status: any; onSettings: () => void; onRefresh: () => void }) {
   const [provider, setProvider] = useState('All venues');
   const [date, setDate] = useState<string | null>(null);
   const slots: TimeSlot[] = status?.availableSlots ?? [];
@@ -246,6 +228,7 @@ function CourtsPanel({ status, onSettings }: { status: any; onSettings: () => vo
   const visible = slots.filter(slot => (provider === 'All venues' || slot.provider === provider) && (!date || slot.date === date));
   return (
     <>
+      <HoldsPanel onChanged={onRefresh} />
       <Paper className="search-hero" p="xl" radius="lg" mb="xl" withBorder>
         <div className="court-art" aria-hidden="true"><i /><b /></div>
         <div className="hero-copy">
@@ -259,25 +242,16 @@ function CourtsPanel({ status, onSettings }: { status: any; onSettings: () => vo
         <SegmentedControl aria-label="Filter by venue" value={provider} onChange={setProvider} data={[{ value: 'All venues', label: 'All venues' }, { value: 'SEB', label: 'SEB Arena' }, { value: 'BT', label: 'Baltic Tennis' }]} />
         <Select aria-label="Filter by date" placeholder="All dates" clearable value={date} onChange={setDate} data={dates.map(value => ({ value, label: formatDate(value) }))} />
       </Group>
-      {status?.cart?.actions?.map((action: any) => (
-        <Alert key={action.id} mb="md" title={action.state === 'paid' ? 'SEB booking confirmed' : action.state === 'processing' ? 'Booking SEB court…' : 'SEB booking needs attention'} color={action.state === 'paid' ? 'green' : 'yellow'}>
-          <Text size="sm">{action.message || 'Checking current availability…'}</Text>
-          {action.cartCode && <Text size="sm" mt="xs" style={{overflowWrap: 'anywhere'}}>Cart code: {action.cartCode}</Text>}
-          {action.bookingsUrl && <Button component="a" href={action.bookingsUrl} target="_blank" rel="noreferrer" variant="light" size="xs" mt="xs">View SEB bookings</Button>}
-        </Alert>
-      ))}
       {!status ? <Center py={48}><Stack align="center"><Loader size="sm" /><Text c="dimmed">Loading your radar…</Text></Stack></Center>
-        : status.scanDates && !status.scanDates.near.length && !status.scanDates.future.length ? <Paper p="xl" withBorder ta="center"><Text fw={600}>No scan dates selected</Text><Text c="dimmed" size="sm">Select dates in Settings and save to start scanning.</Text><Button mt="md" onClick={onSettings}>Choose dates</Button></Paper>
+        : status.scanDates && !status.scanDates.dates.length ? <Paper p="xl" withBorder ta="center"><Text fw={600}>No scan dates selected</Text><Text c="dimmed" size="sm">Select dates in Settings and save to start scanning.</Text><Button mt="md" onClick={onSettings}>Choose dates</Button></Paper>
         : !status.lastPoll && slots.length === 0 ? <Paper p="xl" withBorder ta="center"><Text fw={600}>Waiting for the first scan</Text><Text c="dimmed" size="sm">Results will appear automatically when the scan finishes.</Text></Paper>
         : slots.length > 0 && visible.length === 0 ? <Paper p="xl" withBorder ta="center"><Text fw={600}>No slots match these filters</Text><Button mt="md" variant="light" onClick={() => { setProvider('All venues'); setDate(null); }}>Clear filters</Button></Paper>
         : <SlotTable slots={visible} hasErrors={status?.providerErrors?.length > 0} />}
       {status?.lastPoll && slots.length === 0 && <Center><Button variant="light" onClick={onSettings}>Adjust dates or times</Button></Center>}
-      <details className="scan-details"><summary>Scan details & booking setup</summary>
-        <Text size="sm" mt="sm">Selected near-term dates: {status?.scanDates?.near?.join(', ') || 'none — scanning off'}.</Text>
-        {status?.scanStatus?.near && <Text size="sm">Near-term scanner: {status.scanStatus.near.inProgress ? 'checking now' : status.scanStatus.near.running ? 'scheduled' : 'stopped'}{status.scanStatus.near.nextPoll ? `; next check ${new Date(status.scanStatus.near.nextPoll).toLocaleTimeString()}` : ''}.</Text>}
-        <Text size="sm" c="dimmed" mt="sm">Cart notifications: {status?.cart?.connected ? 'connected to Home Assistant' : 'Home Assistant connection unavailable'}.</Text>
-        <Text size="sm" mt="sm">Touch and hold a phone court alert, then choose Book &amp; pay to complete one booking with SEB account credit, up to €100. No extension or Shortcut is needed. View the confirmed booking in Chrome or Safari while signed into SEB.</Text>
-      {status?.futureScan && <Text size="xs" c="dimmed" mt="sm">Future SEB: {status.futureScan.datesChecked} dates, {status.futureScan.skippedDates?.length ?? 0} booked dates skipped, every {status.futureScan.intervalHours} hours. Last scan: {new Date(status.futureScan.lastScan).toLocaleString()}. Next: {new Date(status.futureScan.nextScan).toLocaleString()}.</Text>}
+      <details className="scan-details"><summary>Scan details & how holding works</summary>
+        <Text size="sm" mt="sm">Selected dates: {status?.scanDates?.dates?.length ? `${status.scanDates.dates.length} (${status.scanDates.dates[0]} – ${status.scanDates.dates.at(-1)}); Baltic Tennis gets ${status.scanDates.btDates.length}` : 'none — scanning off'}.</Text>
+        {status?.scanStatus && <Text size="sm">Scanner: {status.scanStatus.inProgress ? 'checking now' : status.scanStatus.running ? 'scheduled' : 'stopped'}{status.scanStatus.nextPoll ? `; next check ${new Date(status.scanStatus.nextPoll).toLocaleTimeString()}` : ''}.</Text>}
+        <Text size="sm" mt="sm">When a court matches, the radar holds the soonest one for you and sends a notification. Tap it to open this page, then confirm and pay, or release the court. Unconfirmed holds expire after about 10 minutes and that slot is skipped for an hour.</Text>
       {status?.lastPoll && (
         <Group gap={4} mt="md" wrap="wrap">
           <Text size="xs" c="dimmed">
@@ -312,136 +286,6 @@ function CourtsPanel({ status, onSettings }: { status: any; onSettings: () => vo
       )}
       </details>
     </>
-  );
-}
-
-function BookingsPanel() {
-  const [bookings, setBookings] = useState<BookingItem[]>([]);
-  const [errors, setErrors] = useState<string[]>([]);
-  const [loading, setLoading] = useState(true);
-
-  const load = useCallback(async () => {
-    setLoading(true);
-    try {
-      const data = await fetchBookings();
-      setBookings(data.bookings ?? []);
-      setErrors(data.errors ?? []);
-    } catch {
-      setErrors(['Failed to fetch bookings']);
-    }
-    setLoading(false);
-  }, []);
-
-  useEffect(() => {
-    load();
-  }, [load]);
-
-  if (loading) {
-    return (
-      <Center py="xl">
-        <Loader size="sm" />
-      </Center>
-    );
-  }
-
-  return (
-    <Stack gap="md">
-      {errors.length > 0 && (
-        <Alert color="red" variant="light" title="Error">
-          {errors.map((e, i) => (
-            <div key={i}>{e}</div>
-          ))}
-        </Alert>
-      )}
-      {bookings.length === 0 ? (
-        <Center py={48}>
-          <Stack align="center" gap="xs">
-            <Text size="2.5rem" opacity={0.7}>&#128203;</Text>
-            <Text fw={600} size="md">{errors.length ? 'Bookings could not be fully checked' : 'Your next session starts here'}</Text>
-            <Text size="sm" c="dimmed">{errors.length ? 'Try refreshing to check your bookings again.' : 'Your upcoming bookings will appear here once you book with a connected venue.'}</Text>
-          </Stack>
-        </Center>
-      ) : (
-        <Stack gap="lg">
-          <Group gap="xs" align="baseline">
-            <Text size="2rem" fw={700} className="lh-mono" style={{ color: 'var(--lh-accent)' }} lh={1}>
-              {bookings.length}
-            </Text>
-            <Text size="sm" c="dimmed" fw={500}>
-              booking{bookings.length !== 1 ? 's' : ''}
-            </Text>
-          </Group>
-          {Object.entries(
-            bookings.reduce<Record<string, BookingItem[]>>((acc, b) => {
-              (acc[b.date] ??= []).push(b);
-              return acc;
-            }, {}),
-          )
-            .sort()
-            .map(([date, items]) => (
-              <Stack key={date} gap="sm">
-                <Group
-                  justify="space-between"
-                  pb={6}
-                  style={{ borderBottom: '1px solid var(--lh-border)' }}
-                >
-                  <Text fw={600} size="sm" c="dimmed">{formatDate(date)}</Text>
-                  <Badge size="sm" variant="default" radius="xl">
-                    {items.length} booking{items.length !== 1 ? 's' : ''}
-                  </Badge>
-                </Group>
-                <SimpleGrid cols={{ base: 1, xs: 2, sm: 3 }} spacing="sm">
-                  {items
-                    .sort((a, b) => a.startTime.localeCompare(b.startTime))
-                    .map((b, i) => (
-                      <Paper
-                        key={i}
-                        withBorder
-                        p="sm"
-                        radius="md"
-                        className="slot-card slot-card-booked"
-                      >
-                        <Group justify="space-between" mb={4}>
-                          <Text className="lh-mono" fw={600} size="sm">
-                            {b.startTime} &ndash; {b.endTime}
-                          </Text>
-                          <Badge size="xs" variant="light" color="gray" radius="xl">
-                            {b.durationMinutes} min
-                          </Badge>
-                        </Group>
-                        <Group justify="space-between">
-                          <Text size="xs" c="dimmed" truncate>
-                            {b.courtName}
-                          </Text>
-                          <Badge size="xs" variant="dot" color="yellow">
-                            {b.provider === 'BT' ? 'Baltic Tennis' : 'SEB Arena'}
-                          </Badge>
-                        </Group>
-                        {(b.price || b.status) && (
-                          <Group gap="xs" mt={4}>
-                            {b.price && (
-                              <Text size="xs" c="dimmed">
-                                {b.price}
-                              </Text>
-                            )}
-                            {b.status && (
-                              <Text size="xs" c="dimmed">
-                                {b.status}
-                              </Text>
-                            )}
-                          </Group>
-                        )}
-                      </Paper>
-                    ))}
-                </SimpleGrid>
-              </Stack>
-            ))}
-        </Stack>
-      )}
-      <Button variant="default" size="xs" onClick={load}>
-        Refresh
-      </Button>
-    </Stack>
   );
 }
 
@@ -488,22 +332,9 @@ function SettingsPanel({ onSaved }: { onSaved: () => void }) {
           <Text fw={600} size="sm">01 / When do you want to play?</Text>
         </Card.Section>
         <Card.Section inheritPadding py="md">
-          <Text size="sm" fw={600}>Choose days in the next two weeks</Text>
-          <Text size="xs" c="dimmed" mb="sm">Only selected dates are scanned. No days selected means near-term scanning is off. Dates use Europe/Vilnius time.</Text>
-          <SimpleGrid cols={{base: 2, sm: 4}} spacing="sm">
-            {Array.from({length: 14}, (_, i) => scanDateBounds().day(i + 1)).map(date => (
-              <Checkbox key={date} label={formatDate(date)} checked={(config.scan_dates ?? []).includes(date)} onChange={event => update('scan_dates', event.currentTarget.checked ? [...(config.scan_dates ?? []), date].sort() : (config.scan_dates ?? []).filter(value => value !== date))} />
-            ))}
-          </SimpleGrid>
-          <Text fw={600} size="sm" mt="lg">SEB future weekdays</Text>
-          <Text size="xs" c="dimmed" mb="sm">Also check these weekdays from 15 days to {config.seb_future_months ?? 6} months ahead. Leave all weekdays off to scan only the dates selected above.</Text>
-          <Group gap="sm">
-            {[['Mon',1],['Tue',2],['Wed',3],['Thu',4],['Fri',5],['Sat',6],['Sun',0]].map(([label, day]) => (
-              <Checkbox key={day} label={label} checked={(config.seb_future_weekdays ?? []).includes(Number(day))} onChange={event => update('seb_future_weekdays', event.currentTarget.checked ? [...(config.seb_future_weekdays ?? []), Number(day)] : (config.seb_future_weekdays ?? []).filter(value=>value!==day))} />
-            ))}
-          </Group>
-          <NumberInput mt="md" label="Future SEB scan months" description="How many months ahead to scan (1–12)." min={1} max={12} allowDecimal={false} value={config.seb_future_months ?? 6} onChange={value=>update('seb_future_months',Number(value)||6)} />
-          <NumberInput mt="md" label="Future SEB scan interval (hours)" description="Near-term dates keep your regular scanning interval. SEB requests use batches of 7 dates." min={1} max={24} allowDecimal={false} value={config.seb_future_interval_hours ?? 2} onChange={value=>update('seb_future_interval_hours',Number(value)||2)} />
+          <Text size="sm" fw={600}>Choose the days you want to play</Text>
+          <Text size="xs" c="dimmed" mb="sm">Only selected dates are scanned, every check interval. Pick any day from tomorrow up to about six months ahead (SEB's booking horizon).</Text>
+          <ScanDatePicker value={config.scan_dates ?? []} onChange={dates => update('scan_dates', dates)} />
 
         </Card.Section>
       </Card>
@@ -631,6 +462,7 @@ function SettingsPanel({ onSaved }: { onSaved: () => void }) {
 
       <Card withBorder radius="md">
         <Text fw={600} mb="md">Notifications & scanning</Text>
+        <Switch mb="md" label="Hold matching courts for me" description="When a court matches, hold the soonest one (about 10 minutes) and notify you. Tap the notification to confirm and pay, or release it. Nothing is paid until you confirm." checked={config.auto_hold ?? true} onChange={e => update('auto_hold', e.currentTarget.checked)} />
         <SimpleGrid cols={{ base: 1, sm: 2 }} spacing="lg">
             <NumberInput
               label="Check every (seconds)"
@@ -856,7 +688,7 @@ function App() {
 
     switch (page) {
       case 'tennis-courts':
-        return <>{tennisWarnings}<CourtsPanel status={status} onSettings={() => navigate('settings')} /></>;
+        return <>{tennisWarnings}<CourtsPanel status={status} onSettings={() => navigate('settings')} onRefresh={refresh} /></>;
       case 'tennis-bookings':
         return <>{tennisWarnings}<BookingsPanel /></>;
       case 'settings':

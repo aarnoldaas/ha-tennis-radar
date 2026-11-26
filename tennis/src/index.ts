@@ -1,16 +1,13 @@
 import { BookingCache } from './booking-cache.js';
-import { checkFutureAvailability } from './future-scan.js';
 import { loadOptions, validateConfig, getEffectiveIntervalMs, type AddonOptions } from './utils/config.js';
 import { createServer, globalState } from './server.js';
 import { PollingManager } from './polling.js';
 import { CourtProviderManager } from './providers/manager.js';
 import { HomeAssistantNotifier } from './notifications.js';
 import { BookingReminderManager } from './booking-reminders.js';
-import { CartActions } from './cart-actions.js';
-import { HomeAssistantEvents } from './ha-events.js';
+import { HoldService, confirmPagePath } from './holds.js';
 import { matchingSlots } from './providers/matching.js';
 import { scanDatePlan } from './utils/scan-dates.js';
-import type { CheckResult } from './providers/manager.js';
 import type { Booking } from './providers/types.js';
 
 // Booking fetches are network-heavy (BT does an HTML scrape with login), so the
@@ -34,36 +31,20 @@ if (configWarnings.length > 0) {
   console.warn('[TennisRadar] Config warnings:', configWarnings.map(w => w.message).join('; '));
 }
 
-const cartActions = new CartActions(() => options);
-const notifier = new HomeAssistantNotifier(slots => cartActions.create(slots));
-const haEvents = new HomeAssistantEvents(async action => {
-  const message = await cartActions.handle(action);
-  if (!message) return;
-  const result = cartActions.list().find(item => item.id === action);
-  const title = result?.state === 'paid' ? 'SEB booking confirmed' : 'SEB booking result';
-  await Promise.allSettled([
-    notifier.sendPersistentNotification(message, title, 'tennis_cart_result'),
-    ...(options.notify_device ? [notifier.sendMobilePush(options.notify_device, title, message,
-      result?.bookingsUrl ? [{action: 'URI', title: 'View SEB bookings', uri: result.bookingsUrl}] : undefined)] : []),
-  ]).then(results => results.forEach(result => { if (result.status === 'rejected') console.error('[SEB booking] Result notification failed:', result.reason); }));
-  if (result?.state === 'paid') {
-    bookingCache = createBookingCache();
-    void refetchBookingsAndTick();
-  }
-});
-haEvents.start();
+const notifier = new HomeAssistantNotifier();
 const reminderManager = new BookingReminderManager();
 let providerManager = new CourtProviderManager(options);
-const futureOptions = () => ({...options,baltic_tennis_enabled:false});
-let futureProviderManager = new CourtProviderManager(futureOptions(), 2_000);
 function createBookingCache(): BookingCache {
   const manager = providerManager;
-  return new BookingCache(() => manager.fetchBookings(scanDatePlan(options).future.at(-1)));
+  return new BookingCache(() => manager.fetchBookings(scanDatePlan(options).dates.at(-1)));
 }
 let bookingCache = createBookingCache();
+// Courts the radar finds are held here until the user confirms and pays on the add-on page.
+const holds = new HoldService(() => options, {
+  get: () => bookingCache.get(),
+  invalidate: () => { bookingCache = createBookingCache(); void refetchBookingsAndTick(); },
+});
 let configRevision = 0;
-const scans: Record<'near' | 'future', CheckResult> = {near:{slots:[],errors:[]},future:{slots:[],errors:[]}};
-const futureIntervalMs = () => options.seb_future_interval_hours * 60 * 60_000;
 
 // Track which providers we've already sent error notifications for
 const notifiedErrors = new Set<string>();
@@ -131,48 +112,21 @@ function stopBookingTimers(): void {
   bookingTickTimer = null;
 }
 
-async function scan(scope: 'near' | 'future') {
+async function scan() {
   const revision = configRevision;
-  const manager = scope === 'near' ? providerManager : futureProviderManager;
-  const plan = scanDatePlan(options);
-  let dates = plan[scope];
-  let skippedDates: string[] = [];
+  const manager = providerManager;
+  const {dates} = scanDatePlan(options);
   const start = Date.now();
-  let result: CheckResult = {slots:[],errors:[]};
-  if (manager.hasActiveProviders && dates.length) {
-    if (scope === 'future') {
-      try {
-        const checked = await checkFutureAvailability(dates,
-          () => bookingCache.get(),
-          remaining => revision === configRevision ? manager.checkAll(remaining) : Promise.resolve({slots:[],errors:[]}));
-        result = checked.result;
-        dates = checked.dates;
-        skippedDates = checked.skippedDates;
-        console.log(`[TennisRadar] Future scan skipped ${skippedDates.length} booked date(s): ${skippedDates.join(', ') || 'none'}`);
-      } catch (error) {
-        result.errors = [{provider:'Existing bookings',date:dates.join(', '),error:error instanceof Error ? error.message : String(error),time:new Date().toISOString(),nextRetryAt:new Date(Date.now()+futureIntervalMs()).toISOString(),failures:1}];
-        dates = [];
-      }
-    } else {
-      result = await manager.checkAll(dates);
-    }
-  }
+  const result = manager.hasActiveProviders && dates.length ? await manager.checkAll(dates) : {slots: [], errors: []};
   if (revision !== configRevision) return; // Discard results from replaced settings.
-  scans[scope] = result;
-  const now = new Date().toISOString();
-  globalState.lastPollTime = now;
-  if (scope === 'future') globalState.futureScan = {lastScan:now,nextScan:new Date(Date.now()+futureIntervalMs()).toISOString(),datesChecked:dates.length,skippedDates,intervalHours:options.seb_future_interval_hours};
-  // The two schedules keep independent results; a near scan cannot erase future slots.
-  globalState.latestResults = [
-    ...scans.near.slots.filter(slot=>plan.near.includes(slot.date)),
-    ...scans.future.slots.filter(slot=>plan.future.includes(slot.date)),
-  ];
-  const errors = [...scans.near.errors,...scans.future.errors.map(error=>({...error,provider:`${error.provider} (future dates)`,nextRetryAt:globalState.futureScan?.nextScan ?? error.nextRetryAt}))];
+  globalState.lastPollTime = new Date().toISOString();
+  globalState.latestResults = result.slots.filter(slot => dates.includes(slot.date));
+  const errors = result.errors;
   globalState.providerErrors = errors;
   globalState.disabledProviders = [];
   const providerBreakdown: Record<string, number> = {};
   for (const slot of globalState.latestResults) providerBreakdown[slot.provider]=(providerBreakdown[slot.provider]??0)+1;
-  globalState.pollStats = {durationMs:Date.now()-start,datesChecked:plan.near.length+(globalState.futureScan?.datesChecked ?? 0),totalSlots:globalState.latestResults.length,providerBreakdown};
+  globalState.pollStats = {durationMs:Date.now()-start,datesChecked:dates.length,totalSlots:globalState.latestResults.length,providerBreakdown};
   for (const name of notifiedErrors) if (!errors.some(error=>error.provider===name)) notifiedErrors.delete(name);
   for (const error of errors) {
     if (error.failures >= 3 && !notifiedErrors.has(error.provider)) {
@@ -181,54 +135,65 @@ async function scan(scope: 'near' | 'future') {
     }
   }
   const matching = matchingSlots(result.slots,options);
-  if (matching.length) await notifier.sendCourtAlert(matching,options.notify_device || undefined);
-  console.log(`[TennisRadar] ${scope} scan: ${dates.length} dates, ${matching.length} matching slots.`);
+  await alertOrHold(matching);
+  console.log(`[TennisRadar] Scan: ${dates.length} dates, ${matching.length} matching slots.`);
+}
+
+/**
+ * With auto-hold on, hold the soonest matching court and notify the user to confirm it.
+ * While a hold waits for the user, no other holds or alerts are sent. Falls back to a
+ * plain alert when nothing could be held (or auto-hold is off).
+ */
+async function alertOrHold(matching: ReturnType<typeof matchingSlots>): Promise<void> {
+  if (!matching.length) return;
+  if (options.auto_hold && holds.active) return;
+  const hold = options.auto_hold ? await holds.autoHold(matching).catch(error => { console.error('[Holds] Auto-hold failed:', error); return undefined; }) : undefined;
+  if (hold) {
+    try {
+      await notifier.sendHoldNotification(hold, confirmPagePath(), options.notify_device || undefined, matching.length - 1);
+    } catch (error) {
+      console.error('[Holds] Could not notify about the hold:', error);
+    }
+    return;
+  }
+  await notifier.sendCourtAlert(matching,options.notify_device || undefined);
 }
 
 const poller = new PollingManager(async () => {
-  await scan('near');
+  await scan();
   poller.updateInterval(getEffectiveIntervalMs(options));
 }, {intervalMs:getEffectiveIntervalMs(options)});
-const futurePoller = new PollingManager(() => scan('future'), {intervalMs:futureIntervalMs(),maxBackoffMs:24*60*60_000});
 
 function onConfigChange(newOptions: AddonOptions) {
   console.log('[TennisRadar] Config updated, reloading providers...');
   configRevision++;
   options = newOptions;
-  scans.near = {slots:[],errors:[]};
-  scans.future = {slots:[],errors:[]};
   globalState.latestResults = [];
-  globalState.futureScan = null;
   providerManager.disposeAll();
   providerManager = new CourtProviderManager(options);
   bookingCache = createBookingCache();
   cachedBookings = [];
-  futureProviderManager.disposeAll();
-  futureProviderManager = new CourtProviderManager(futureOptions(), 2_000);
+  holds.configure();
   globalState.providerErrors = [];
   globalState.disabledProviders = [];
   notifiedErrors.clear();
   poller.updateInterval(getEffectiveIntervalMs(options));
   poller.requestPoll();
-  futurePoller.updateInterval(futureIntervalMs());
-  futurePoller.requestPoll();
   startBookingTimers();
 }
 
 function onResumeProviders() {
   providerManager.resumeAll();
-  futureProviderManager.resumeAll();
   globalState.providerErrors = [];
   globalState.disabledProviders = [];
   notifiedErrors.clear();
   poller.requestPoll();
-  futurePoller.requestPoll();
   console.log('[TennisRadar] All providers resumed via UI');
 }
 
 createServer({
   port: 8099,
-  getScanStatus: () => ({near: poller.getStatus(), future: futurePoller.getStatus()}),
+  getScanStatus: () => poller.getStatus(),
   testNotification: async () => {
     if (!options.notify_device.trim()) throw new Error('Save a mobile notification device first.');
     await notifier.sendMobilePush(options.notify_device, 'Tennis Radar test', 'Phone notifications are working. Court alerts are sent when selected dates have matching availability.');
@@ -237,19 +202,16 @@ createServer({
   onConfigChange,
   onResumeProviders,
   fetchBookings: () => bookingCache.get(),
-  getCartStatus: () => ({connected: haEvents.connected, actions: cartActions.list()}),
+  holds,
 });
 poller.start();
-futurePoller.start();
 startBookingTimers();
 
 const shutdown = async (signal: string) => {
   console.log(`[TennisRadar] Received ${signal}, shutting down...`);
   configRevision++;
   stopBookingTimers();
-  haEvents.stop();
-  await Promise.all([poller.stop(),futurePoller.stop()]);
-  futureProviderManager.disposeAll();
+  await poller.stop();
   providerManager.disposeAll();
   process.exit(0);
 };

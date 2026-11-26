@@ -87,3 +87,21 @@ button, input { font: inherit; }
 }
 @media (prefers-reduced-motion: reduce) { *, *::before, *::after { animation: none !important; transition: none !important; scroll-behavior: auto !important; } }
 :root[data-mantine-color-scheme='dark'] { --mantine-color-dimmed: #a6b5aa !important; }
+
+/* ── Held courts ──────────────────────────────────────────── */
+.hold-yellow { border-left-color: #f5a623; }
+.hold-green { border-left-color: var(--lh-accent); }
+.hold-red { border-left-color: #ff6b6b; }
+.hold-gray { border-left-color: var(--lh-border); }
+
+/* ── Scan date picker ─────────────────────────────────────── */
+.dp-months { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 24px; }
+.dp-grid { display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); gap: 4px; }
+.dp-weekday { text-align: center; font-size: 11px; color: var(--lh-text-secondary); padding-bottom: 2px; }
+.dp-day { min-height: 40px; border: 1px solid transparent; border-radius: 8px; background: var(--lh-surface-1); color: var(--lh-text-primary); font: inherit; font-size: 14px; cursor: pointer; font-variant-numeric: tabular-nums; }
+.dp-day:hover:not(:disabled) { background: var(--lh-surface-3); }
+.dp-day:disabled { background: transparent; color: #5c6c61; cursor: default; }
+.dp-day.dp-today { border-color: var(--lh-border); }
+.dp-day.dp-selected { background: var(--lh-accent); color: #182514; font-weight: 700; }
+.dp-day.dp-seb-only.dp-selected { background: #a6b5aa; }
+@media (max-width: 640px) { .dp-months { grid-template-columns: 1fr; } .dp-month:nth-child(2) { display: none; } }

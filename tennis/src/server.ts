@@ -8,6 +8,7 @@ import type { AddonOptions } from './utils/config.js';
 import { loadOptions, saveOptions, validateConfig } from './utils/config.js';
 import { matchingSlots } from './providers/matching.js';
 import { normalizeSebPlaces } from './providers/seb-places.js';
+import { registerHoldRoutes, type HoldService } from './holds.js';
 
 // Shared state — updated by the polling loop
 export interface PollStats {
@@ -26,14 +27,12 @@ export interface ProviderError {
 
 export const globalState: {
   lastPollTime: string | null;
-  futureScan: {lastScan: string; nextScan: string; datesChecked: number; skippedDates: string[]; intervalHours: number} | null;
   latestResults: TimeSlot[];
   pollStats: PollStats | null;
   providerErrors: ProviderError[];
   disabledProviders: string[];
 } = {
   lastPollTime: null,
-  futureScan: null,
   latestResults: [],
   pollStats: null,
   providerErrors: [],
@@ -47,7 +46,7 @@ function findAsset(dir: string, base: string, ext: string): string {
   return match || `${base}.${ext}`;
 }
 
-export function createServer(options: { getScanStatus?: () => unknown; testNotification?: () => Promise<void>; getCartStatus?: () => unknown; port: number; getOptions: () => AddonOptions; onConfigChange: (opts: AddonOptions) => void; onResumeProviders: () => void; fetchBookings: () => Promise<{ bookings: any[]; errors: string[] }> }) {
+export function createServer(options: { getScanStatus?: () => unknown; testNotification?: () => Promise<void>; port: number; getOptions: () => AddonOptions; onConfigChange: (opts: AddonOptions) => void; onResumeProviders: () => void; fetchBookings: () => Promise<{ bookings: any[]; errors: string[] }>; holds?: HoldService }) {
   const app = Fastify({ logger: true });
   const appDir = resolve(process.env.APP_DIR || '/app');
   const publicDir = join(appDir, 'public');
@@ -92,17 +91,16 @@ export function createServer(options: { getScanStatus?: () => unknown; testNotif
     const sebActive = opts.seb_enabled && !!opts.seb_session_token && opts.seb_places.length > 0;
     const btActive = opts.baltic_tennis_enabled && !!opts.baltic_tennis_username && !!opts.baltic_tennis_password;
     return {
-      running: (dates.near.length > 0 && (sebActive || btActive)) || (sebActive && dates.future.length > 0),
+      running: (sebActive && dates.dates.length > 0) || (btActive && dates.btDates.length > 0),
       scanDates: dates,
       scanStatus: options.getScanStatus?.(),
       lastPoll: globalState.lastPollTime,
-      futureScan: globalState.futureScan,
       totalSlots: globalState.latestResults.length,
       pollStats: globalState.pollStats,
       configWarnings: validateConfig(opts),
       providerErrors: globalState.providerErrors,
       disabledProviders: globalState.disabledProviders,
-      cart: options.getCartStatus?.(),
+      activeHold: options.holds?.active ?? null,
       availableSlots: matchingSlots(globalState.latestResults, opts),
     };
   });
@@ -133,15 +131,6 @@ export function createServer(options: { getScanStatus?: () => unknown; testNotif
       seb_places: normalizeSebPlaces(body.seb_places ?? current.seb_places),
     };
 
-    if (!Number.isInteger(updated.seb_future_months) || updated.seb_future_months < 1 || updated.seb_future_months > 12) {
-      return reply.code(400).send({error:'Future scan months must be a whole number between 1 and 12.'});
-    }
-
-    if (!Number.isInteger(updated.seb_future_interval_hours) || updated.seb_future_interval_hours < 1 || updated.seb_future_interval_hours > 24
-      || !Array.isArray(updated.seb_future_weekdays) || updated.seb_future_weekdays.some(day=>!Number.isInteger(day) || day<0 || day>6)) {
-      return reply.code(400).send({error:'Future scan interval must be 1–24 hours and weekdays must be between 0 and 6.'});
-    }
-
     if (!Array.isArray(updated.scan_dates) || updated.scan_dates.some(date => typeof date !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(date))) {
       return reply.code(400).send({error:'Scan dates must be a list of YYYY-MM-DD dates.'});
     }
@@ -166,6 +155,8 @@ export function createServer(options: { getScanStatus?: () => unknown; testNotif
     options.onResumeProviders();
     return { success: true };
   });
+
+  if (options.holds) registerHoldRoutes(app, options.holds);
 
   app.listen({ port: options.port, host: '0.0.0.0' });
   return app;

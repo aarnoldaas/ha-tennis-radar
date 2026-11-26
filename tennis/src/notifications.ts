@@ -1,5 +1,6 @@
 import type { Booking, TimeSlot } from './providers/types.js';
 import type { ReminderThreshold } from './booking-reminders.js';
+import type { Hold } from './holds.js';
 
 export interface NotificationAction {
   action: string;
@@ -8,7 +9,6 @@ export interface NotificationAction {
 }
 
 export class HomeAssistantNotifier {
-  constructor(private createCartAction?: (slots: TimeSlot[]) => NotificationAction | undefined) {}
   private token = process.env.SUPERVISOR_TOKEN ?? '';
   private baseUrl = 'http://supervisor/core/api';
   private notifiedSlots = new Map<string, number>(); // slotKey -> timestamp
@@ -44,10 +44,11 @@ export class HomeAssistantNotifier {
     });
   }
 
-  async sendMobilePush(deviceId: string, title: string, message: string, actions?: NotificationAction[]): Promise<void> {
+  async sendMobilePush(deviceId: string, title: string, message: string, actions?: NotificationAction[], openPath?: string): Promise<void> {
     const data: Record<string, unknown> = { title, message };
-    if (actions) {
-      data.data = { tag: 'tennis-court-radar', actions };
+    if (actions || openPath) {
+      // `url` (iOS) and `clickAction` (Android) open a path when the notification itself is tapped.
+      data.data = { tag: 'tennis-court-radar', ...(actions ? {actions} : {}), ...(openPath ? {url: openPath, clickAction: openPath} : {}) };
     }
     await this.callService('notify', `mobile_app_${deviceId.trim().replace(/^(notify\.)?mobile_app_/, '')}`, data);
   }
@@ -102,10 +103,7 @@ export class HomeAssistantNotifier {
 
     if (deviceId) {
       try {
-        const cartAction = this.createCartAction?.(newSlots);
-        const actionHelp = '\nBook & pay uses SEB account credit, up to €100 for one court and your configured duration, preferring 21 → 1. Tap within 15 minutes. This completes a paid booking.';
-        await this.sendMobilePush(deviceId, title, message + (cartAction ? actionHelp : ''), [
-          ...(cartAction ? [cartAction] : []),
+        await this.sendMobilePush(deviceId, title, message, [
           { action: 'URI', title: 'Open Booking Site', uri: newSlots.some(s => s.provider === 'SEB') ? 'https://book.sebarena.lt/' : 'https://savitarna.baltictennis.lt/reservation/short' },
           { action: 'DISMISS_TENNIS', title: 'Dismiss' },
         ]);
@@ -123,6 +121,22 @@ export class HomeAssistantNotifier {
     for (const s of newSlots) {
       this.notifiedSlots.set(deliveryKey(s), now);
     }
+  }
+
+  /** A court was held for the user; tapping opens the add-on page where they confirm and pay. */
+  async sendHoldNotification(hold: Hold, openPath: string, deviceId?: string, otherMatches = 0): Promise<void> {
+    const day = new Date(`${hold.date}T12:00:00Z`).toLocaleDateString('en-GB', {weekday: 'short', day: 'numeric', month: 'short', timeZone: 'UTC'});
+    const minutesLeft = Math.max(1, Math.round((Date.parse(hold.expiresAt) - Date.now()) / 60_000));
+    const venue = hold.provider === 'SEB' ? 'SEB Arena' : 'Baltic Tennis';
+    const price = hold.totalEur != null ? ` · €${hold.totalEur.toFixed(2)}` : '';
+    const title = `🎾 Held: ${hold.courtName} ${day} ${hold.startTime}–${hold.endTime}`;
+    const message = `${venue}${price}. Tap to confirm within ${minutesLeft} min. Nothing is paid until you confirm.${otherMatches ? ` ${otherMatches} more matching slot${otherMatches === 1 ? '' : 's'} also free.` : ''}`;
+    const results = await Promise.allSettled([
+      this.sendPersistentNotification(`${message}\n\n[Confirm booking](${openPath})`, title, 'tennis_court_hold'),
+      ...(deviceId ? [this.sendMobilePush(deviceId, title, message, [{action: 'URI', title: 'Confirm booking', uri: openPath}], openPath)] : []),
+    ]);
+    results.forEach(result => { if (result.status === 'rejected') console.error('[Notifier] Hold notification failed:', result.reason); });
+    if (results.every(result => result.status === 'rejected')) throw new Error('Hold notification could not be delivered');
   }
 
   async sendBookingReminder(

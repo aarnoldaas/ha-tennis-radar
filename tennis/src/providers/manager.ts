@@ -2,6 +2,7 @@ import type { AddonOptions } from '../utils/config.js';
 import type { ICourtProvider, TimeSlot, Booking } from './types.js';
 import { SebProvider } from './seb.js';
 import { BalticTennisProvider } from './baltic-tennis.js';
+import { scanDateBounds } from '../utils/scan-dates.js';
 
 export interface ProviderErrorInfo {
   provider: string;
@@ -25,12 +26,12 @@ export class CourtProviderManager {
   private providerErrors = new Map<string, ProviderErrorInfo>();
   private consecutiveFailures = new Map<string, number>();
 
-  constructor(options: AddonOptions, sebBatchDelayMs = 0) {
+  constructor(options: AddonOptions) {
     // Instantiate every provider that has credentials so bookings can always be
     // fetched. The *_enabled flags only control whether the provider participates
     // in radar polling.
     if (options.seb_session_token) {
-      const seb = new SebProvider(options.seb_session_token, options.seb_places, sebBatchDelayMs);
+      const seb = new SebProvider(options.seb_session_token, options.seb_places);
       this.providers.push(seb);
       if (options.seb_enabled) this.radarEnabled.add(seb.name);
     }
@@ -60,10 +61,15 @@ export class CourtProviderManager {
 
     console.log(`[ProviderManager] Fetching available courts for ${dates.length} date(s): ${dates.join(', ')} (${activeProviders.length} active provider(s))`);
 
+    // Baltic Tennis only receives dates inside its booking window; later dates go to SEB alone.
+    const btEnd = scanDateBounds().btEnd;
+    const datesFor = (p: ICourtProvider) => p.key === 'BT' ? dates.filter(date => date <= btEnd) : dates;
     const results = await Promise.allSettled(
       activeProviders.map(p => {
-        console.log(`[ProviderManager] Querying ${p.name} for ${dates.length} date(s)`);
-        return p.getAvailability(dates);
+        const providerDates = datesFor(p);
+        if (!providerDates.length) return Promise.resolve([] as TimeSlot[]);
+        console.log(`[ProviderManager] Querying ${p.name} for ${providerDates.length} date(s)`);
+        return p.getAvailability(providerDates);
       }),
     );
 
@@ -183,6 +189,7 @@ export function mergeConsecutiveBookings(bookings: Booking[]): Booking[] {
           durationMinutes: cur.durationMinutes + b.durationMinutes,
           price: combinePrices(cur.price, b.price),
           status: cur.status ?? b.status,
+          ...(cur.orderIds || b.orderIds ? {orderIds: [...(cur.orderIds ?? []), ...(b.orderIds ?? [])]} : {}),
         };
         cur = merged;
       } else {

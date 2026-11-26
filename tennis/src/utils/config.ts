@@ -5,12 +5,11 @@ import { normalizeSebPlaces } from '../providers/seb-places.js';
 export interface AddonOptions {
   poll_interval_seconds: number;
   scan_dates: string[];
-  seb_future_weekdays: number[];
-  seb_future_interval_hours: number;
-  seb_future_months: number;
   preferred_start_time: string;
   preferred_end_time: string;
   preferred_duration_minutes: number;
+  /** Put the soonest matching court on hold and notify the user to confirm. */
+  auto_hold: boolean;
   notify_device: string;
   seb_enabled: boolean;
   seb_session_token: string;
@@ -27,12 +26,10 @@ const CONFIG_PATH = `${DATA_DIR}/config.json`;
 const DEFAULTS: AddonOptions = {
   poll_interval_seconds: 30,
   scan_dates: [],
-  seb_future_weekdays: [],
-  seb_future_interval_hours: 2,
-  seb_future_months: 6,
   preferred_start_time: '17:00',
   preferred_end_time: '21:00',
   preferred_duration_minutes: 60,
+  auto_hold: true,
   notify_device: '',
   seb_enabled: true,
   seb_session_token: '',
@@ -70,10 +67,10 @@ function migrateKeys(obj: Record<string, any>): Record<string, any> {
   delete result['alpha_vantage_api_key'];
   delete result['anthropic_api_key'];
   delete result['todo_entity_id'];
-  result.seb_future_weekdays = Array.isArray(result.seb_future_weekdays)
-    ? [...new Set(result.seb_future_weekdays.filter((day: unknown) => Number.isInteger(day) && Number(day) >= 0 && Number(day) <= 6))] : [];
-  if (!Number.isInteger(result.seb_future_interval_hours) || result.seb_future_interval_hours < 1 || result.seb_future_interval_hours > 24) result.seb_future_interval_hours = 2;
-  if (!Number.isInteger(result.seb_future_months) || result.seb_future_months < 1 || result.seb_future_months > 12) result.seb_future_months = 6;
+  // Separate future scanning was removed: dates are now selected individually up to six months ahead.
+  delete result['seb_future_weekdays'];
+  delete result['seb_future_interval_hours'];
+  delete result['seb_future_months'];
   return result;
 }
 
@@ -107,8 +104,8 @@ export interface ConfigWarning {
 export function validateConfig(opts: AddonOptions): ConfigWarning[] {
   const warnings: ConfigWarning[] = [];
 
-  if (!scanDatePlan(opts).near.length) {
-    warnings.push({field: 'scan_dates', message: 'Near-term scanning is off: select dates in the next two weeks in Settings and save. Expired dates are not scanned.'});
+  if (!scanDatePlan(opts).dates.length) {
+    warnings.push({field: 'scan_dates', message: 'Scanning is off: select dates in Settings and save. Past dates are not scanned.'});
   }
 
   if (!opts.notify_device.trim()) {

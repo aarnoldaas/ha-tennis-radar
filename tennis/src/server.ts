@@ -5,9 +5,8 @@ import { readFileSync, readdirSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import type { TimeSlot } from './providers/types.js';
 import type { AddonOptions } from './utils/config.js';
-import { loadOptions, saveOptions, validateConfig } from './utils/config.js';
+import { loadOptions, mergeOptions, saveOptions, validateConfig, providerEnabled } from './utils/config.js';
 import { matchingSlots } from './providers/matching.js';
-import { normalizeSebPlaces } from './providers/seb-places.js';
 import { registerHoldRoutes, type HoldService } from './holds.js';
 
 // Shared state — updated by the polling loop
@@ -46,7 +45,7 @@ function findAsset(dir: string, base: string, ext: string): string {
   return match || `${base}.${ext}`;
 }
 
-export function createServer(options: { getScanStatus?: () => unknown; testNotification?: () => Promise<void>; port: number; getOptions: () => AddonOptions; onConfigChange: (opts: AddonOptions) => void; onResumeProviders: () => void; fetchBookings: () => Promise<{ bookings: any[]; errors: string[] }>; holds?: HoldService }) {
+export function createServer(options: { getScanStatus?: () => unknown; getBookedDates?: () => Promise<string[]>; testNotification?: () => Promise<void>; port: number; getOptions: () => AddonOptions; onConfigChange: (opts: AddonOptions) => void; onResumeProviders: () => void; fetchBookings: () => Promise<{ bookings: any[]; errors: string[] }>; holds?: HoldService }) {
   const app = Fastify({ logger: true });
   const appDir = resolve(process.env.APP_DIR || '/app');
   const publicDir = join(appDir, 'public');
@@ -87,9 +86,9 @@ export function createServer(options: { getScanStatus?: () => unknown; testNotif
   // API: return current status
   app.get('/api/status', async () => {
     const opts = options.getOptions();
-    const dates = scanDatePlan(opts);
-    const sebActive = opts.seb_enabled && !!opts.seb_session_token && opts.seb_places.length > 0;
-    const btActive = opts.baltic_tennis_enabled && !!opts.baltic_tennis_username && !!opts.baltic_tennis_password;
+    const dates = scanDatePlan(opts, new Date(), await options.getBookedDates?.().catch(() => []) ?? []);
+    const sebActive = providerEnabled(opts, 'SEB').scan && !!opts.seb_session_token && opts.seb_places.length > 0;
+    const btActive = providerEnabled(opts, 'BT').scan && !!opts.baltic_tennis_username && !!opts.baltic_tennis_password;
     return {
       running: (sebActive && dates.dates.length > 0) || (btActive && dates.btDates.length > 0),
       scanDates: dates,
@@ -125,15 +124,13 @@ export function createServer(options: { getScanStatus?: () => unknown; testNotif
     const body = request.body as Partial<AddonOptions>;
     const current = loadOptions();
 
-    const updated: AddonOptions = {
-      ...current,
-      ...body,
-      seb_places: normalizeSebPlaces(body.seb_places ?? current.seb_places),
-    };
-
-    if (!Array.isArray(updated.scan_dates) || updated.scan_dates.some(date => typeof date !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(date))) {
-      return reply.code(400).send({error:'Scan dates must be a list of YYYY-MM-DD dates.'});
+    if (body.scan_days !== undefined && (typeof body.scan_days !== 'object' || body.scan_days === null || Array.isArray(body.scan_days))) {
+      return reply.code(400).send({error: 'Scan days must map YYYY-MM-DD dates to a time window number.'});
     }
+    if (body.scan_windows !== undefined && !Array.isArray(body.scan_windows)) {
+      return reply.code(400).send({error: 'Time windows must be a list.'});
+    }
+    const updated: AddonOptions = mergeOptions(current, body);
 
     saveOptions(updated);
     options.onConfigChange(updated);

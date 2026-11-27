@@ -102,6 +102,23 @@ button, input { font: inherit; }
 .dp-day:hover:not(:disabled) { background: var(--lh-surface-3); }
 .dp-day:disabled { background: transparent; color: #5c6c61; cursor: default; }
 .dp-day.dp-today { border-color: var(--lh-border); }
-.dp-day.dp-selected { background: var(--lh-accent); color: #182514; font-weight: 700; }
-.dp-day.dp-seb-only.dp-selected { background: #a6b5aa; }
+.dp-day { position: relative; display: flex; flex-direction: column; align-items: center; justify-content: center; line-height: 1.1; }
+.dp-day small { font-size: 10px; font-weight: 700; opacity: .75; }
+.dp-day.dp-selected { color: #182514; font-weight: 700; }
+.dp-w1 { --dp-color: var(--lh-accent); }
+.dp-w2 { --dp-color: #c9b8f7; }
+.dp-w3 { --dp-color: #f6c58d; }
+.dp-day.dp-selected, .dp-day.dp-selected:hover:not(:disabled) { background: var(--dp-color); }
+.dp-day.dp-seb-only:not(:disabled) { border: 1px dashed #4a5d51; }
+.dp-day.dp-seb-only.dp-selected { border-color: #182514a0; }
+.dp-day.dp-unset { background: var(--lh-surface-3) !important; color: var(--lh-text-secondary); text-decoration: line-through; }
+.dp-day.dp-booked::after { content: ''; position: absolute; top: 4px; right: 4px; width: 8px; height: 8px; border-radius: 50%; background: #f2e14c; box-shadow: 0 0 0 2px var(--lh-surface-1); }
+.dp-day.dp-booked.dp-selected { background: repeating-linear-gradient(135deg, var(--dp-color) 0 6px, color-mix(in srgb, var(--dp-color) 55%, var(--lh-surface-1)) 6px 12px) !important; }
+.dp-legend { font-size: 12px; color: var(--lh-text-secondary); }
+.dp-key { display: inline-flex; align-items: center; gap: 6px; }
+.dp-key b { display: inline-grid; place-items: center; width: 18px; height: 18px; border-radius: 5px; background: var(--dp-color); color: #182514; font-size: 11px; }
+.dp-key-booked i { width: 8px; height: 8px; border-radius: 50%; background: #f2e14c; }
+.dp-chip-booked { text-decoration: line-through; }
+.window-row { display: grid; grid-template-columns: 28px 1fr 1fr auto; gap: 8px; align-items: end; }
+.window-row .dp-key b { width: 24px; height: 24px; margin-bottom: 9px; }
 @media (max-width: 640px) { .dp-months { grid-template-columns: 1fr; } .dp-month:nth-child(2) { display: none; } }

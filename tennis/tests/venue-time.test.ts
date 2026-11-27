@@ -14,7 +14,7 @@ it('starts config validation and scanning when Swedish date formatting falls bac
   expect(() => new Date(`${localized}T12:00:00Z`).toISOString()).toThrow(RangeError);
   expect(venueDateTime(now)).toEqual({date:'2026-09-10',time:'01:30'});
   expect(scanDateBounds(now).tomorrow).toBe('2026-09-11');
-  expect(scanDatePlan({scan_dates:['2026-09-11']},now).dates).toEqual(['2026-09-11']);
+  expect(scanDatePlan({scan_windows:[{start:'17:00',end:'21:00'}],scan_days:{'2026-09-11':1}},now).dates).toEqual(['2026-09-11']);
   expect(() => validateConfig(loadOptions())).not.toThrow();
 });
 it('keeps sortable dates and 24-hour times across winter, midnight and DST changes', () => {

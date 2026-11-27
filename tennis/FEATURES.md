@@ -15,17 +15,18 @@ This repository contains only the Tennis Radar add-on.
 
 ## Court Availability Monitoring
 
-- **Scan startup and diagnostics** — saving settings and retrying connections trigger immediate scans; changes during a scan queue one fresh scan without overlap. Missing or expired selected dates produce a visible warning. Scan details show selected dates, active scanning and the next scheduled check.
+- **Scan startup and diagnostics** — saving settings and retrying connections trigger immediate scans; changes during a scan queue one fresh scan without overlap. Missing or expired selected dates produce a visible warning. Scan details show the scanned days, how many were skipped because you have a court, and each venue's state and next check.
 - **Notification test** — Settings can send a test push to the saved device without court availability or booking actions, and displays HA acceptance or the delivery error.
-- **Automatic polling** with configurable interval (10–3600 seconds, default 30s)
+- **Per-venue scanning** — SEB Arena and Baltic Tennis each have their own **Scan** switch, **Hold matching courts** switch and **Check every (seconds)** interval (10–3600 s, default 60 s), and each runs its own scan loop. A venue with scanning off sends no availability requests (its login is still used for bookings and balances). Saving settings or retrying connections checks both venues immediately
 - **Multi-provider support** — query multiple tennis court systems simultaneously
-- **Date scanning** — check only explicitly selected dates, from tomorrow up to **6 months** ahead (SEB's booking horizon; its price list in the capture ran to 2027-06-01). Every selected date is checked on the one regular interval. No selection means no scanning; past and out-of-window dates are ignored. There is no automatic fallback and no separate future schedule or recurring weekdays (removed in 1.55.0; old `seb_future_*` settings are dropped on load)
-- **Shared booking cache** — the bookings page, auto-hold (overlap check), hold actions and reminders share one network refresh per hour, including simultaneous requests, covering all configured providers through the latest selected date. Failed lookups are also cached for an hour. Startup, settings changes, payments and cancellations refresh immediately. External bookings and cancellations may take up to one hour to appear. Dates with existing bookings are still scanned.
+- **Date scanning** — check only explicitly selected dates, from tomorrow up to **6 months** ahead (SEB's booking horizon; its price list in the capture ran to 2027-06-01). Each selected day is checked on each venue's interval. No selection means no scanning; past and out-of-window dates are ignored. There is no automatic fallback and no separate future schedule or recurring weekdays (removed in 1.55.0; old `seb_future_*` settings are dropped on load)
+- **Shared booking cache** — the bookings page, auto-hold (overlap check), hold actions and reminders share one network refresh per hour, including simultaneous requests, covering all configured providers through the latest selected date. Failed lookups are also cached for an hour. Startup, settings changes, payments and cancellations refresh immediately. External bookings and cancellations may take up to one hour to appear.
+- **Booked days are not scanned** — a selected day you already have a court on (at either venue, from the booking cache) is skipped by both venues and shown in the calendar. It is scanned again once the booking is cancelled (immediately when cancelled in the add-on; within the hour when cancelled on the venue site). If the booking lookup fails, all selected days are scanned
 - **Baltic Tennis window** — Baltic Tennis only receives selected dates within the next **14 days**; later dates are checked at SEB only. A scan with no Baltic Tennis dates does not contact it.
 - **SEB request speed** — SEB answers one date in about 1 s but eight dates in about 4 s (measured from a book.sebarena.lt capture). Scans therefore send **one date per request, up to 4 in parallel**. Baltic Tennis calendar pages are fetched **up to 3 dates in parallel**, sharing one login. Each request retains its 20-second timeout. With many selected dates each check sends one SEB request per date, so Settings suggests a longer check interval above 20 dates. Changing settings clears old results.
 - **Container date compatibility** — assemble machine-readable dates from named Intl parts instead of parsing locale-formatted text. Supports English-only ICU runtimes for scanning, reminder cleanup and booking freshness checks.
 - **Calendar boundary** — date selection uses Europe/Vilnius dates and a 6-calendar-month horizon, clamped to the last day of the target month.
-- **Time preferences** — filter by earliest start time and latest end time
+- **Time windows** — up to three windows (earliest start – latest finish, e.g. 17:00–21:00 and 07:00–09:00). Each selected day uses one window, and courts on that day must fit inside it. A day whose window is cleared is not scanned and is shown struck through. 1.57 settings move to window 1 (the old start/end), every old date on window 1, and the old hold switch and interval copied to both venues
 - **Duration filtering** — minimum booking duration (30–180 minutes)
 - **Slot merging** — consecutive 30-minute slots merged into continuous blocks
 
@@ -57,8 +58,8 @@ This repository contains only the Tennis Radar add-on.
 
 ## Hold and Confirm
 
-- **Auto-hold** (Settings → "Hold matching courts for me", on by default) — when a scan finds matching courts, the radar holds the **soonest** date and time for the preferred session length, starting at the earliest matching time. Ties go to SEB court 21 → 1, then Baltic Tennis. Days that already have a booking at either venue are skipped, so a booked day never gets a second court held. If a court cannot be held it tries the next match (up to 3), then falls back to a plain alert. Holding costs nothing; the venue keeps the court for about 10 minutes
-- **One hold at a time** — while a hold waits for the user (or a payment runs), no new holds or court alerts are sent
+- **Auto-hold** (each venue's "Hold matching courts" switch, on by default) — when a venue's scan finds matching courts, the radar holds the **soonest** date and time for the preferred session length, starting at the earliest matching time. Ties go to SEB court 21 → 1, then Baltic Tennis. Days that already have a booking at either venue are skipped, so a booked day never gets a second court held. If a court cannot be held it tries the next match (up to 3), then falls back to a plain alert. A venue with holding off only sends court alerts. Because each venue scans on its own interval, the soonest-first choice is made within the venue whose scan found the courts Holding costs nothing; the venue keeps the court for about 10 minutes
+- **One hold at a time** — while a hold waits for the user (or a payment runs), venues with holding on send no new holds or court alerts; a venue with holding off keeps sending alerts
 - **Ignored holds** — a hold that expires, fails or is released unpaid puts that exact court and time on a **1-hour cooldown**, so a court is not blocked from other players every 10 minutes. Other matching slots can still be held
 - **Notification** — "🎾 Held: <court> <day> <time>" with venue, price, minutes left and how many other matches are free. Tapping the phone notification (`url` / `clickAction`) or its **Confirm booking** button opens the add-on panel at `/hassio/ingress/<slug>`; the slug comes from the container `HOSTNAME`. The persistent HA notification carries the same link. There is no direct-pay button: paying always happens on the page
 - **Confirm page** — the add-on's start page (Find a court) shows the held court at the top with a live countdown, price, the venue balance and two actions: **Confirm and pay** (SEB account credit or Baltic Tennis balance) and **Release court**. Releasing a Baltic Tennis hold removes it from the venue cart; SEB has no release request, so its hold just expires. Outcomes (booked, expired, failed, uncertain, released) stay visible for an hour
@@ -100,10 +101,10 @@ Navigation: **Tennis Radar** (Find a court, My bookings) + **Settings**. On phon
 - Manual refresh button, error handling for fetch failures
 
 ### Settings Screen
-- **Scan dates** — a month calendar (one month on phones, two side by side on wider screens, with month navigation) from tomorrow up to 6 months ahead. Tap days to toggle; selected dates appear as removable chips, grey when beyond the Baltic Tennis window. Clear all, a count of past dates ignored, and a load hint for many dates
-- **Playing preferences** — earliest start, latest finish with inline time validation, minimum session duration
-- **Notifications & scanning** — "Hold matching courts for me" switch (on by default), one polling interval around the clock, mobile notification device guidance
-- **Provider cards** — SEB Arena and Baltic Tennis with always-visible Enabled toggle in the card header; credential fields shown when enabled
+- **01 / What times suit you?** — three numbered, colour-coded time windows (start, finish, Clear) with inline validation (both times, start before end; at least one window), and the minimum session length
+- **02 / Which days?** — a month calendar (one month on phones, two side by side on wider screens, with month navigation) from tomorrow up to 6 months ahead. Each tap moves a day to its next window: off → 1 → 2 → 3 → off, skipping windows that are not set. Days show their window colour and number; a legend lists the windows. Days you already have a court on get a yellow dot (and a striped fill when selected), with the booking in the tooltip and screen-reader label. Days beyond the Baltic Tennis window have a dashed border. Selected days appear as removable chips with their window times ("booked" when skipped). Summary of days scanned and skipped, Clear all, and a load hint for many days
+- **Provider cards** — SEB Arena and Baltic Tennis, each with a **Scan** switch in the header, **Hold matching courts** and **Check every (seconds)** (disabled while scanning is off), and the credential fields (always shown, since bookings and balances use them)
+- **Notifications** — mobile notification device guidance and a test push
 - **Advanced options** — collapsible debug logging toggle
 - Persistent draft when changing app tabs, discard action, disabled unchanged saves, loading/retry feedback, and reload/close warning for unsaved edits
 - Save bar stays above mobile navigation; inputs are locked while saving
@@ -127,11 +128,11 @@ Navigation: **Tennis Radar** (Find a court, My bookings) + **Settings**. On phon
 - Persistent config stored in `/data/config.json`
 - Falls back to HA add-on options, then defaults
 - Validates settings and returns warnings to UI
-- Legacy key migration (teniso_pasaulis → seb)
+- Legacy key migration (teniso_pasaulis → seb; 1.57 `scan_dates`, `preferred_start_time`/`preferred_end_time`, `auto_hold`, `poll_interval_seconds` → `scan_days`, `scan_windows`, `seb_/baltic_tennis_auto_hold`, `seb_/baltic_tennis_poll_interval_seconds`)
 
 ## API Endpoints
 
-- `GET /api/status` — polling status, available slots, provider stats, config warnings
+- `GET /api/status` — per-venue scan status (`scanStatus.SEB`, `scanStatus.BT`), scan plan (`selected`, `dates`, `btDates`, `booked`), available slots, provider stats, config warnings
 - `GET /api/bookings` — user's existing court bookings from all providers
 - `GET /api/config`, `POST /api/config` — read/update configuration
 - `POST /api/resume` — re-enable disabled providers

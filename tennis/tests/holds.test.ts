@@ -12,7 +12,7 @@ import type { Booking, TimeSlot } from '../src/providers/types.js';
 
 const NOW = new Date('2026-11-26T12:00:00Z');
 const slot = (extra: Partial<TimeSlot>): TimeSlot => ({courtId: '145', courtName: 'SEB 21', date: '2026-12-02', startTime: '18:00', endTime: '20:00', durationMinutes: 120, status: 'available', provider: 'SEB', ...extra});
-const options = (extra = {}) => ({...loadOptions(), auto_hold: true, preferred_duration_minutes: 60, seb_session_token: 'token', baltic_tennis_username: 'u', baltic_tennis_password: 'p', ...extra});
+const options = (extra = {}) => ({...loadOptions(), seb_auto_hold: true, baltic_tennis_auto_hold: true, preferred_duration_minutes: 60, seb_session_token: 'token', baltic_tennis_username: 'u', baltic_tennis_password: 'p', ...extra});
 let dir: string;
 beforeEach(() => { dir = mkdtempSync(join(tmpdir(), 'tennis-holds-')); vi.useFakeTimers(); vi.setSystemTime(NOW); });
 afterEach(() => { rmSync(dir, {recursive: true, force: true}); vi.useRealTimers(); vi.restoreAllMocks(); vi.unstubAllGlobals(); });
@@ -47,14 +47,21 @@ describe('auto-hold', () => {
     expect(put).toHaveBeenCalledWith('bt-10', '2026-12-02', '10:00', 60);
     expect(hold).toMatchObject({id: 'bt-38709', provider: 'BT', totalEur: 34});
   });
-  it('skips days that already have a booking and does nothing when auto-hold is off', async () => {
+  it('skips days that already have a booking', async () => {
     const booked = setup([{courtName: 'Hard 1', date: '2026-12-02', startTime: '08:00', endTime: '09:00', durationMinutes: 60, provider: 'BT'}]);
     expect(await booked.holds.autoHold([slot({})])).toBeUndefined();
     expect((await booked.holds.autoHold([slot({}), slot({date: '2026-12-03'})]))?.date).toBe('2026-12-03');
-    vi.restoreAllMocks();
-    const off = setup([], {auto_hold: false});
+  });
+  it('holds only at venues with holding on', async () => {
+    const off = setup([], {seb_auto_hold: false});
     expect(await off.holds.autoHold([slot({})])).toBeUndefined();
     expect(off.add).not.toHaveBeenCalled();
+    // Holding is per venue: Baltic Tennis still holds while SEB only notifies.
+    expect((await off.holds.autoHold([slot({}), slot({courtId: 'bt-10', courtName: 'Hard 3', provider: 'BT', startTime: '10:00', endTime: '12:00'})]))?.provider).toBe('BT');
+  });
+  it('does not hold at a venue that is not scanned', async () => {
+    const notScanning = setup([], {seb_enabled: false});
+    expect(await notScanning.holds.autoHold([slot({})])).toBeUndefined();
   });
   it('does not hold the same slot again for an hour after it expired unpaid', async () => {
     const {add, holds} = setup();
@@ -126,7 +133,7 @@ describe('confirming a hold', () => {
     const hold = (await holds.autoHold([slot({})]))!;
     const restarted = new HoldService(() => current, {get: async () => ({bookings: [], errors: []}), invalidate: vi.fn()}, join(dir, 'holds.json'));
     expect(restarted.active?.id).toBe(hold.id);
-    current = {...current, poll_interval_seconds: 120};
+    current = {...current, seb_poll_interval_seconds: 120};
     restarted.configure();
     expect(restarted.active?.id).toBe(hold.id);
     current = {...current, seb_session_token: 'other-account'};

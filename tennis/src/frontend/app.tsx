@@ -28,6 +28,7 @@ import './custom.css';
 import { SEB_PLACE_OPTIONS } from '../providers/seb-places.js';
 import { HoldsPanel, BookingsPanel } from './holds.js';
 import { ScanDatePicker } from './date-picker.js';
+import { isConfiguredWindow, type ScanWindow } from '../utils/scan-dates.js';
 
 const BASE = (window as any).INGRESS_PATH || '';
 
@@ -45,17 +46,18 @@ interface TimeSlot {
 }
 
 interface Config {
-  poll_interval_seconds: number;
-  scan_dates: string[];
-  preferred_start_time: string;
-  preferred_end_time: string;
+  scan_windows: ScanWindow[];
+  scan_days: Record<string, number>;
   preferred_duration_minutes: number;
-  auto_hold: boolean;
   notify_device: string;
   seb_enabled: boolean;
+  seb_auto_hold: boolean;
+  seb_poll_interval_seconds: number;
   seb_session_token: string;
   seb_places: number[];
   baltic_tennis_enabled: boolean;
+  baltic_tennis_auto_hold: boolean;
+  baltic_tennis_poll_interval_seconds: number;
   baltic_tennis_username: string;
   baltic_tennis_password: string;
   debug: boolean;
@@ -243,15 +245,18 @@ function CourtsPanel({ status, onSettings, onRefresh }: { status: any; onSetting
         <Select aria-label="Filter by date" placeholder="All dates" clearable value={date} onChange={setDate} data={dates.map(value => ({ value, label: formatDate(value) }))} />
       </Group>
       {!status ? <Center py={48}><Stack align="center"><Loader size="sm" /><Text c="dimmed">Loading your radar…</Text></Stack></Center>
-        : status.scanDates && !status.scanDates.dates.length ? <Paper p="xl" withBorder ta="center"><Text fw={600}>No scan dates selected</Text><Text c="dimmed" size="sm">Select dates in Settings and save to start scanning.</Text><Button mt="md" onClick={onSettings}>Choose dates</Button></Paper>
+        : status.scanDates && !status.scanDates.dates.length ? <Paper p="xl" withBorder ta="center"><Text fw={600}>{status.scanDates.booked?.length ? 'You have a court on every selected day' : 'No scan days selected'}</Text><Text c="dimmed" size="sm">{status.scanDates.booked?.length ? 'Days you already have a court on are not scanned. Select more days in Settings to keep looking.' : 'Select days in Settings and save to start scanning.'}</Text><Button mt="md" onClick={onSettings}>Choose days</Button></Paper>
         : !status.lastPoll && slots.length === 0 ? <Paper p="xl" withBorder ta="center"><Text fw={600}>Waiting for the first scan</Text><Text c="dimmed" size="sm">Results will appear automatically when the scan finishes.</Text></Paper>
         : slots.length > 0 && visible.length === 0 ? <Paper p="xl" withBorder ta="center"><Text fw={600}>No slots match these filters</Text><Button mt="md" variant="light" onClick={() => { setProvider('All venues'); setDate(null); }}>Clear filters</Button></Paper>
         : <SlotTable slots={visible} hasErrors={status?.providerErrors?.length > 0} />}
       {status?.lastPoll && slots.length === 0 && <Center><Button variant="light" onClick={onSettings}>Adjust dates or times</Button></Center>}
       <details className="scan-details"><summary>Scan details & how holding works</summary>
-        <Text size="sm" mt="sm">Selected dates: {status?.scanDates?.dates?.length ? `${status.scanDates.dates.length} (${status.scanDates.dates[0]} – ${status.scanDates.dates.at(-1)}); Baltic Tennis gets ${status.scanDates.btDates.length}` : 'none — scanning off'}.</Text>
-        {status?.scanStatus && <Text size="sm">Scanner: {status.scanStatus.inProgress ? 'checking now' : status.scanStatus.running ? 'scheduled' : 'stopped'}{status.scanStatus.nextPoll ? `; next check ${new Date(status.scanStatus.nextPoll).toLocaleTimeString()}` : ''}.</Text>}
-        <Text size="sm" mt="sm">When a court matches, the radar holds the soonest one for you and sends a notification. Tap it to open this page, then confirm and pay, or release the court. Unconfirmed holds expire after about 10 minutes and that slot is skipped for an hour.</Text>
+        <Text size="sm" mt="sm">Scanned days: {status?.scanDates?.dates?.length ? `${status.scanDates.dates.length} (${status.scanDates.dates[0]} – ${status.scanDates.dates.at(-1)}); Baltic Tennis gets ${status.scanDates.btDates.length}` : 'none — scanning off'}{status?.scanDates?.booked?.length ? `; ${status.scanDates.booked.length} skipped because you have a court` : ''}.</Text>
+        {status?.scanStatus && ['SEB', 'BT'].map(key => {
+          const scanner = status.scanStatus[key];
+          return scanner && <Text key={key} size="sm">{key === 'SEB' ? 'SEB Arena' : 'Baltic Tennis'}: {scanner.inProgress ? 'checking now' : scanner.running ? 'scheduled' : 'stopped'}{scanner.nextPoll ? `; next check ${new Date(scanner.nextPoll).toLocaleTimeString()}` : ''}.</Text>;
+        })}
+        <Text size="sm" mt="sm">When a court matches at a venue with holding on, the radar holds the soonest one for you and sends a notification. Tap it to open this page, then confirm and pay, or release the court. Unconfirmed holds expire after about 10 minutes and that slot is skipped for an hour.</Text>
       {status?.lastPoll && (
         <Group gap={4} mt="md" wrap="wrap">
           <Text size="xs" c="dimmed">
@@ -289,6 +294,21 @@ function CourtsPanel({ status, onSettings, onRefresh }: { status: any; onSetting
   );
 }
 
+/** Per-venue switches: hold matches automatically, and how often this venue is checked. */
+function ProviderScanControls({hold, interval, scanning, onHold, onInterval}: {
+  hold: boolean; interval: number; scanning: boolean; onHold: (value: boolean) => void; onInterval: (value: number) => void;
+}) {
+  return (
+    <SimpleGrid cols={{ base: 1, sm: 2 }} spacing="sm">
+      <Switch label="Hold matching courts" disabled={!scanning}
+        description={scanning ? 'Hold the soonest match (about 10 minutes) and notify you to confirm. Off: only notify.' : 'Turn on scanning to find courts here.'}
+        checked={scanning && hold} onChange={e => onHold(e.currentTarget.checked)} />
+      <NumberInput label="Check every (seconds)" description="60–120 s keeps the load on the venue low." min={10} max={3600} disabled={!scanning}
+        value={interval} onChange={v => onInterval(typeof v === 'number' ? v : interval)} size="sm" />
+    </SimpleGrid>
+  );
+}
+
 function SettingsPanel({ onSaved }: { onSaved: () => void }) {
   const [config, setConfig] = useState<Config | null>(null);
   const [saved, setSaved] = useState<Config | null>(null);
@@ -313,7 +333,23 @@ function SettingsPanel({ onSaved }: { onSaved: () => void }) {
     setSaveResult(null);
     setConfig(prev => (prev ? { ...prev, [key]: value } : prev));
   }, []);
-  const invalidTime = !!config && (!config.preferred_start_time || !config.preferred_end_time || config.preferred_start_time >= config.preferred_end_time);
+  const [booked, setBooked] = useState<Map<string, string>>(new Map());
+  useEffect(() => {
+    fetch(`${BASE}/api/bookings`).then(res => res.ok ? res.json() : {bookings: []}).then(result => {
+      const map = new Map<string, string>();
+      for (const booking of result.bookings ?? []) {
+        const text = `${booking.courtName} ${booking.startTime}–${booking.endTime}`;
+        map.set(booking.date, map.has(booking.date) ? `${map.get(booking.date)}, ${text}` : text);
+      }
+      setBooked(map);
+    }).catch(() => undefined);
+  }, []);
+  const windowError = (window: ScanWindow) => (window.start || window.end) && !isConfiguredWindow(window) ? 'Set both times, start before end.' : undefined;
+  const invalidTime = !!config && (config.scan_windows.some(window => !!windowError(window)) || !config.scan_windows.some(isConfiguredWindow));
+  const setWindow = (index: number, patch: Partial<ScanWindow>) => {
+    if (!config) return;
+    update('scan_windows', config.scan_windows.map((window, i) => i === index ? {...window, ...patch} : window));
+  };
   const handleSave = async () => {
     if (!config || invalidTime) return;
     setSaving(true);
@@ -329,52 +365,45 @@ function SettingsPanel({ onSaved }: { onSaved: () => void }) {
       <fieldset disabled={saving} className="settings-fields">
       <Card withBorder radius="md" className="lh-card-accent">
         <Card.Section withBorder inheritPadding py="xs">
-          <Text fw={600} size="sm">01 / When do you want to play?</Text>
+          <Text fw={600} size="sm">01 / What times suit you?</Text>
         </Card.Section>
         <Card.Section inheritPadding py="md">
-          <Text size="sm" fw={600}>Choose the days you want to play</Text>
-          <Text size="xs" c="dimmed" mb="sm">Only selected dates are scanned, every check interval. Pick any day from tomorrow up to about six months ahead (SEB's booking horizon).</Text>
-          <ScanDatePicker value={config.scan_dates ?? []} onChange={dates => update('scan_dates', dates)} />
-
+          <Text size="xs" c="dimmed" mb="sm">Set up to three time windows. In the calendar below, tap a day to scan it in window 1, tap again for window 2, then 3, then off.</Text>
+          <Stack gap="xs">
+            {config.scan_windows.map((window, index) => (
+              <div key={index} className="window-row">
+                <span className={`dp-key dp-w${index + 1}`}><b>{index + 1}</b></span>
+                <TextInput label={index === 0 ? 'Earliest start' : undefined} aria-label={`Window ${index + 1} earliest start`} type="time" size="sm"
+                  value={window.start} onChange={e => setWindow(index, {start: e.currentTarget.value})} error={windowError(window)} />
+                <TextInput label={index === 0 ? 'Latest finish' : undefined} aria-label={`Window ${index + 1} latest finish`} type="time" size="sm"
+                  value={window.end} onChange={e => setWindow(index, {end: e.currentTarget.value})} />
+                <Button size="sm" variant="subtle" color="gray" aria-label={`Clear window ${index + 1}`} disabled={!window.start && !window.end}
+                  onClick={() => setWindow(index, {start: '', end: ''})}>Clear</Button>
+              </div>
+            ))}
+          </Stack>
+          {!config.scan_windows.some(isConfiguredWindow) && <Text size="xs" c="red" mt="xs">Set at least one time window.</Text>}
+          <NumberInput
+            mt="md"
+            maw={260}
+            label="Minimum session (minutes)"
+            min={30}
+            max={180}
+            step={30}
+            value={config.preferred_duration_minutes}
+            onChange={v => update('preferred_duration_minutes', typeof v === 'number' ? v : config.preferred_duration_minutes)}
+            size="sm"
+          />
         </Card.Section>
       </Card>
 
       <Card withBorder radius="md">
         <Card.Section withBorder inheritPadding py="xs">
-          <Text fw={600} size="sm">02 / Your playing preferences</Text>
+          <Text fw={600} size="sm">02 / Which days?</Text>
         </Card.Section>
         <Card.Section inheritPadding py="md">
-          <SimpleGrid cols={{ base: 1, sm: 2 }} spacing="sm">
-            <TextInput
-              label="Earliest start"
-              type="time"
-              value={config.preferred_start_time}
-              onChange={e => update('preferred_start_time', e.currentTarget.value)}
-              size="sm"
-            />
-            <TextInput
-              label="Latest finish"
-              type="time"
-              error={invalidTime ? "Choose a finish time after the start." : undefined}
-              value={config.preferred_end_time}
-              onChange={e => update('preferred_end_time', e.currentTarget.value)}
-              size="sm"
-            />
-            <NumberInput
-              label="Minimum session (minutes)"
-              min={30}
-              max={180}
-              step={30}
-              value={config.preferred_duration_minutes}
-              onChange={v =>
-                update(
-                  'preferred_duration_minutes',
-                  typeof v === 'number' ? v : config.preferred_duration_minutes,
-                )
-              }
-              size="sm"
-            />
-          </SimpleGrid>
+          <Text size="xs" c="dimmed" mb="sm">Pick any day from tomorrow up to about six months ahead (SEB's booking horizon). Each venue checks the selected days on its own interval.</Text>
+          <ScanDatePicker value={config.scan_days ?? {}} windows={config.scan_windows} booked={booked} onChange={days => update('scan_days', days)} />
         </Card.Section>
       </Card>
 
@@ -384,15 +413,19 @@ function SettingsPanel({ onSaved }: { onSaved: () => void }) {
             <Text fw={600} size="sm">SEB Arena</Text>
             <Switch
               aria-label="Scan SEB Arena"
+              label="Scan"
+              labelPosition="left"
               checked={config.seb_enabled}
               onChange={e => update('seb_enabled', e.currentTarget.checked)}
               size="sm"
             />
           </Group>
         </Card.Section>
-        {config.seb_enabled && (
-          <Card.Section inheritPadding py="md">
+        <Card.Section inheritPadding py="md">
             <Stack gap="sm">
+              <ProviderScanControls
+                hold={config.seb_auto_hold} interval={config.seb_poll_interval_seconds} scanning={config.seb_enabled}
+                onHold={value => update('seb_auto_hold', value)} onInterval={value => update('seb_poll_interval_seconds', value)} />
               <PasswordInput
                 label="Session token"
                 value={config.seb_session_token}
@@ -422,7 +455,6 @@ function SettingsPanel({ onSaved }: { onSaved: () => void }) {
               </Stack>
             </Stack>
           </Card.Section>
-        )}
       </Card>
 
       <Card withBorder radius="md">
@@ -431,15 +463,19 @@ function SettingsPanel({ onSaved }: { onSaved: () => void }) {
             <Text fw={600} size="sm">Baltic Tennis</Text>
             <Switch
               aria-label="Scan Baltic Tennis"
+              label="Scan"
+              labelPosition="left"
               checked={config.baltic_tennis_enabled}
               onChange={e => update('baltic_tennis_enabled', e.currentTarget.checked)}
               size="sm"
             />
           </Group>
         </Card.Section>
-        {config.baltic_tennis_enabled && (
-          <Card.Section inheritPadding py="md">
-            <SimpleGrid cols={{ base: 1, sm: 2 }} spacing="sm">
+        <Card.Section inheritPadding py="md">
+            <ProviderScanControls
+              hold={config.baltic_tennis_auto_hold} interval={config.baltic_tennis_poll_interval_seconds} scanning={config.baltic_tennis_enabled}
+              onHold={value => update('baltic_tennis_auto_hold', value)} onInterval={value => update('baltic_tennis_poll_interval_seconds', value)} />
+            <SimpleGrid cols={{ base: 1, sm: 2 }} spacing="sm" mt="sm">
               <TextInput
                 label="Username"
                 placeholder="email@example.com"
@@ -456,24 +492,13 @@ function SettingsPanel({ onSaved }: { onSaved: () => void }) {
                 size="sm"
               />
             </SimpleGrid>
+            <Text size="xs" c="dimmed" mt="xs">Baltic Tennis is checked for the next 14 days only.</Text>
           </Card.Section>
-        )}
       </Card>
 
       <Card withBorder radius="md">
-        <Text fw={600} mb="md">Notifications & scanning</Text>
-        <Switch mb="md" label="Hold matching courts for me" description="When a court matches, hold the soonest one (about 10 minutes) and notify you. Tap the notification to confirm and pay, or release it. Nothing is paid until you confirm." checked={config.auto_hold ?? true} onChange={e => update('auto_hold', e.currentTarget.checked)} />
+        <Text fw={600} mb="md">Notifications</Text>
         <SimpleGrid cols={{ base: 1, sm: 2 }} spacing="lg">
-            <NumberInput
-              label="Check every (seconds)"
-              min={10}
-              max={3600}
-              value={config.poll_interval_seconds}
-              onChange={v =>
-                update('poll_interval_seconds', typeof v === 'number' ? v : config.poll_interval_seconds)
-              }
-              size="sm"
-            />
             <TextInput
               label="Mobile notification device"
               placeholder="e.g. iphone"

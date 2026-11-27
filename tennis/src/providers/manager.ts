@@ -48,10 +48,11 @@ export class CourtProviderManager {
     );
   }
 
-  async checkAll(dates: string[]): Promise<CheckResult> {
+  /** Check availability; `only` limits the check to one venue (each venue has its own scan loop). */
+  async checkAll(dates: string[], only?: ICourtProvider['key']): Promise<CheckResult> {
     const allSlots: TimeSlot[] = [];
     const activeProviders = this.providers.filter(
-      p => this.radarEnabled.has(p.name) &&
+      p => this.radarEnabled.has(p.name) && (!only || p.key === only) &&
         (!this.providerErrors.has(p.name) || Date.parse(this.providerErrors.get(p.name)!.nextRetryAt) <= Date.now()),
     );
 
@@ -149,6 +150,10 @@ export class CourtProviderManager {
 
   get hasActiveProviders(): boolean {
     return this.providers.some(p => this.radarEnabled.has(p.name));
+  }
+
+  isScanning(key: ICourtProvider['key']): boolean {
+    return this.providers.some(p => p.key === key && this.radarEnabled.has(p.name));
   }
 
   disposeAll(): void {

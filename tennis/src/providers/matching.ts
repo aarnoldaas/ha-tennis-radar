@@ -1,13 +1,16 @@
 import type { TimeSlot } from './types.js';
 import type { AddonOptions } from '../utils/config.js';
+import { windowForDate } from '../utils/scan-dates.js';
 const minutes = (time: string) => { const [h, m] = time.split(':').map(Number); return h * 60 + m; };
 const time = (value: number) => `${String(Math.floor(value / 60)).padStart(2, '0')}:${String(value % 60).padStart(2, '0')}`;
 
-/** Intersect continuous availability with the requested booking window. */
+/** Intersect continuous availability with the time window selected for that day. */
 export function matchingSlots(slots: TimeSlot[], options: AddonOptions): TimeSlot[] {
   return slots.flatMap(slot => {
-    const start = Math.max(minutes(slot.startTime), minutes(options.preferred_start_time));
-    const end = Math.min(minutes(slot.endTime), minutes(options.preferred_end_time));
+    const window = windowForDate(options, slot.date);
+    if (!window) return [];
+    const start = Math.max(minutes(slot.startTime), minutes(window.start));
+    const end = Math.min(minutes(slot.endTime), minutes(window.end));
     if (slot.status !== 'available' || end - start < options.preferred_duration_minutes) return [];
     return [{...slot, startTime: time(start), endTime: time(end), durationMinutes: end - start}];
   });

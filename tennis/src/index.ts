@@ -1,5 +1,5 @@
 import { BookingCache } from './booking-cache.js';
-import { loadOptions, validateConfig, getEffectiveIntervalMs, type AddonOptions } from './utils/config.js';
+import { loadOptions, validateConfig, getEffectiveIntervalMs, providerEnabled, type AddonOptions, type ProviderKey } from './utils/config.js';
 import { createServer, globalState } from './server.js';
 import { PollingManager } from './polling.js';
 import { CourtProviderManager } from './providers/manager.js';
@@ -8,7 +8,8 @@ import { BookingReminderManager } from './booking-reminders.js';
 import { HoldService, confirmPagePath } from './holds.js';
 import { matchingSlots } from './providers/matching.js';
 import { scanDatePlan } from './utils/scan-dates.js';
-import type { Booking } from './providers/types.js';
+import type { Booking, TimeSlot } from './providers/types.js';
+import type { ProviderErrorInfo } from './providers/manager.js';
 
 // Booking fetches are network-heavy (BT does an HTML scrape with login), so the
 // shared HTTP cache refreshes hourly. A cheap in-memory tick re-evaluates the cached
@@ -18,11 +19,9 @@ const BOOKING_TICK_INTERVAL_MS = 30 * 60 * 1000;
 
 let options = loadOptions();
 console.log('[TennisRadar] Configuration loaded:', {
-  poll_interval_seconds: options.poll_interval_seconds,
-  preferred_start_time: options.preferred_start_time,
-  preferred_end_time: options.preferred_end_time,
-  seb_enabled: options.seb_enabled,
-  baltic_tennis_enabled: options.baltic_tennis_enabled,
+  scan_windows: options.scan_windows,
+  seb: {scan: options.seb_enabled, hold: options.seb_auto_hold, every_seconds: options.seb_poll_interval_seconds},
+  baltic_tennis: {scan: options.baltic_tennis_enabled, hold: options.baltic_tennis_auto_hold, every_seconds: options.baltic_tennis_poll_interval_seconds},
   debug: options.debug,
 });
 
@@ -36,7 +35,7 @@ const reminderManager = new BookingReminderManager();
 let providerManager = new CourtProviderManager(options);
 function createBookingCache(): BookingCache {
   const manager = providerManager;
-  return new BookingCache(() => manager.fetchBookings(scanDatePlan(options).dates.at(-1)));
+  return new BookingCache(() => manager.fetchBookings(scanDatePlan(options).selected.at(-1)));
 }
 let bookingCache = createBookingCache();
 // Courts the radar finds are held here until the user confirms and pays on the add-on page.
@@ -112,21 +111,46 @@ function stopBookingTimers(): void {
   bookingTickTimer = null;
 }
 
-async function scan() {
+const PROVIDERS: ProviderKey[] = ['SEB', 'BT'];
+const slotsByProvider: Record<ProviderKey, TimeSlot[]> = {SEB: [], BT: []};
+const statsByProvider: Partial<Record<ProviderKey, {durationMs: number; datesChecked: number; totalSlots: number; at: string}>> = {};
+
+/** Days you already have a court on (either venue) are not scanned. Uses the hourly booking cache. */
+async function bookedDates(): Promise<string[]> {
+  return (await bookingCache.get()).bookings.map(booking => booking.date);
+}
+
+function publishResults(): void {
+  globalState.latestResults = PROVIDERS.flatMap(key => slotsByProvider[key]);
+  const providerBreakdown: Record<string, number> = {};
+  for (const slot of globalState.latestResults) providerBreakdown[slot.provider] = (providerBreakdown[slot.provider] ?? 0) + 1;
+  const stats = PROVIDERS.map(key => statsByProvider[key]).filter(stat => !!stat);
+  globalState.lastPollTime = stats.map(stat => stat.at).sort().at(-1) ?? null;
+  globalState.pollStats = {
+    durationMs: Math.max(0, ...stats.map(stat => stat.durationMs)),
+    datesChecked: Math.max(0, ...stats.map(stat => stat.datesChecked)),
+    totalSlots: globalState.latestResults.length,
+    providerBreakdown,
+  };
+}
+
+/** One venue's check. Each venue runs on its own interval. */
+async function scan(key: ProviderKey) {
   const revision = configRevision;
   const manager = providerManager;
-  const {dates} = scanDatePlan(options);
+  const plan = scanDatePlan(options, new Date(), await bookedDates());
+  if (revision !== configRevision) return;
+  const dates = key === 'BT' ? plan.btDates : plan.dates;
   const start = Date.now();
-  const result = manager.hasActiveProviders && dates.length ? await manager.checkAll(dates) : {slots: [], errors: []};
+  const scanning = providerEnabled(options, key).scan && manager.isScanning(key);
+  const result = scanning && dates.length ? await manager.checkAll(dates, key) : {slots: [], errors: globalState.providerErrors as ProviderErrorInfo[]};
   if (revision !== configRevision) return; // Discard results from replaced settings.
-  globalState.lastPollTime = new Date().toISOString();
-  globalState.latestResults = result.slots.filter(slot => dates.includes(slot.date));
+  slotsByProvider[key] = result.slots.filter(slot => slot.provider === key && dates.includes(slot.date));
+  statsByProvider[key] = {durationMs: Date.now() - start, datesChecked: dates.length, totalSlots: slotsByProvider[key].length, at: new Date().toISOString()};
+  publishResults();
   const errors = result.errors;
   globalState.providerErrors = errors;
   globalState.disabledProviders = [];
-  const providerBreakdown: Record<string, number> = {};
-  for (const slot of globalState.latestResults) providerBreakdown[slot.provider]=(providerBreakdown[slot.provider]??0)+1;
-  globalState.pollStats = {durationMs:Date.now()-start,datesChecked:dates.length,totalSlots:globalState.latestResults.length,providerBreakdown};
   for (const name of notifiedErrors) if (!errors.some(error=>error.provider===name)) notifiedErrors.delete(name);
   for (const error of errors) {
     if (error.failures >= 3 && !notifiedErrors.has(error.provider)) {
@@ -134,20 +158,21 @@ async function scan() {
       await notifier.sendError(`Tennis Radar: ${error.provider} is temporarily unavailable after ${error.failures} failures. ${error.error}. Automatic retries continue.`,options.notify_device || undefined);
     }
   }
-  const matching = matchingSlots(result.slots,options);
-  await alertOrHold(matching);
-  console.log(`[TennisRadar] Scan: ${dates.length} dates, ${matching.length} matching slots.`);
+  const matching = matchingSlots(slotsByProvider[key], options);
+  await alertOrHold(key, matching);
+  if (scanning) console.log(`[TennisRadar] ${key} scan: ${dates.length} dates, ${matching.length} matching slots${plan.booked.length ? `, ${plan.booked.length} booked day(s) skipped` : ''}.`);
 }
 
 /**
- * With auto-hold on, hold the soonest matching court and notify the user to confirm it.
- * While a hold waits for the user, no other holds or alerts are sent. Falls back to a
- * plain alert when nothing could be held (or auto-hold is off).
+ * When holding is on for this venue, hold the soonest matching court and notify the user to
+ * confirm it. While a hold waits for the user, that venue sends no other holds or alerts.
+ * Falls back to a plain alert when nothing could be held (or holding is off for the venue).
  */
-async function alertOrHold(matching: ReturnType<typeof matchingSlots>): Promise<void> {
+async function alertOrHold(key: ProviderKey, matching: ReturnType<typeof matchingSlots>): Promise<void> {
   if (!matching.length) return;
-  if (options.auto_hold && holds.active) return;
-  const hold = options.auto_hold ? await holds.autoHold(matching).catch(error => { console.error('[Holds] Auto-hold failed:', error); return undefined; }) : undefined;
+  const holdEnabled = providerEnabled(options, key).hold;
+  if (holdEnabled && holds.active) return;
+  const hold = holdEnabled ? await holds.autoHold(matching).catch(error => { console.error('[Holds] Auto-hold failed:', error); return undefined; }) : undefined;
   if (hold) {
     try {
       await notifier.sendHoldNotification(hold, confirmPagePath(), options.notify_device || undefined, matching.length - 1);
@@ -159,10 +184,14 @@ async function alertOrHold(matching: ReturnType<typeof matchingSlots>): Promise<
   await notifier.sendCourtAlert(matching,options.notify_device || undefined);
 }
 
-const poller = new PollingManager(async () => {
-  await scan();
-  poller.updateInterval(getEffectiveIntervalMs(options));
-}, {intervalMs:getEffectiveIntervalMs(options)});
+const pollers: Record<ProviderKey, PollingManager> = Object.fromEntries(PROVIDERS.map(key => {
+  const poller: PollingManager = new PollingManager(async () => {
+    await scan(key);
+    poller.updateInterval(getEffectiveIntervalMs(options, key));
+  }, {intervalMs: getEffectiveIntervalMs(options, key)});
+  return [key, poller];
+})) as Record<ProviderKey, PollingManager>;
+const pollAll = () => { for (const key of PROVIDERS) pollers[key].requestPoll(); };
 
 function onConfigChange(newOptions: AddonOptions) {
   console.log('[TennisRadar] Config updated, reloading providers...');
@@ -177,8 +206,9 @@ function onConfigChange(newOptions: AddonOptions) {
   globalState.providerErrors = [];
   globalState.disabledProviders = [];
   notifiedErrors.clear();
-  poller.updateInterval(getEffectiveIntervalMs(options));
-  poller.requestPoll();
+  slotsByProvider.SEB = []; slotsByProvider.BT = [];
+  for (const key of PROVIDERS) pollers[key].updateInterval(getEffectiveIntervalMs(options, key));
+  pollAll();
   startBookingTimers();
 }
 
@@ -187,13 +217,14 @@ function onResumeProviders() {
   globalState.providerErrors = [];
   globalState.disabledProviders = [];
   notifiedErrors.clear();
-  poller.requestPoll();
+  pollAll();
   console.log('[TennisRadar] All providers resumed via UI');
 }
 
 createServer({
   port: 8099,
-  getScanStatus: () => poller.getStatus(),
+  getScanStatus: () => Object.fromEntries(PROVIDERS.map(key => [key, pollers[key].getStatus()])),
+  getBookedDates: bookedDates,
   testNotification: async () => {
     if (!options.notify_device.trim()) throw new Error('Save a mobile notification device first.');
     await notifier.sendMobilePush(options.notify_device, 'Tennis Radar test', 'Phone notifications are working. Court alerts are sent when selected dates have matching availability.');
@@ -204,14 +235,14 @@ createServer({
   fetchBookings: () => bookingCache.get(),
   holds,
 });
-poller.start();
+for (const key of PROVIDERS) pollers[key].start();
 startBookingTimers();
 
 const shutdown = async (signal: string) => {
   console.log(`[TennisRadar] Received ${signal}, shutting down...`);
   configRevision++;
   stopBookingTimers();
-  await poller.stop();
+  await Promise.all(PROVIDERS.map(key => pollers[key].stop()));
   providerManager.disposeAll();
   process.exit(0);
 };

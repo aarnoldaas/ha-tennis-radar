@@ -4,17 +4,35 @@ import { SebProvider } from '../src/providers/seb.js';
 import { BalticTennisProvider } from '../src/providers/baltic-tennis.js';
 import { CourtProviderManager } from '../src/providers/manager.js';
 import { loadOptions } from '../src/utils/config.js';
+import { matchingSlots } from '../src/providers/matching.js';
+import { nextWindow } from '../src/frontend/date-picker.js';
 const now=new Date('2026-09-09T12:00:00Z');
 afterEach(()=>{vi.useRealTimers();vi.restoreAllMocks();vi.unstubAllGlobals();});
 
+const windows=[{start:'07:00',end:'09:00'},{start:'',end:''},{start:'18:00',end:'21:00'}];
+const days=(dates:string[],window=1)=>({scan_windows:windows,scan_days:Object.fromEntries(dates.map(date=>[date,window]))});
 it('scans only selected dates from tomorrow up to six months ahead', () => {
-  const plan=scanDatePlan({scan_dates:['2026-09-01','2026-09-09','2026-09-10','2026-09-23','2026-09-23','2026-11-20','2027-03-09','2027-03-10']},now);
+  const plan=scanDatePlan(days(['2026-09-01','2026-09-09','2026-09-10','2026-09-23','2026-09-23','2026-11-20','2027-03-09','2027-03-10']),now);
   expect(plan.dates).toEqual(['2026-09-10','2026-09-23','2026-11-20','2027-03-09']);
   expect(plan.lastDate).toBe('2027-03-09');
   expect(plan.btDates).toEqual(['2026-09-10','2026-09-23']);
 });
+it('skips days you already have a court on and days whose window is not set', () => {
+  const plan=scanDatePlan({scan_windows:windows,scan_days:{'2026-09-10':1,'2026-09-11':2,'2026-09-12':3,'2026-09-13':1}},now,['2026-09-13','2026-10-01']);
+  expect(plan).toMatchObject({selected:['2026-09-10','2026-09-12','2026-09-13'],dates:['2026-09-10','2026-09-12'],btDates:['2026-09-10','2026-09-12'],booked:['2026-09-13']});
+});
+it('matches each day against its own time window', () => {
+  const options={...loadOptions(),preferred_duration_minutes:60,scan_windows:windows,scan_days:{'2026-09-10':1,'2026-09-12':3}};
+  const free=(date:string)=>({courtId:'1',courtName:'SEB 01',date,startTime:'06:00',endTime:'22:00',durationMinutes:960,status:'available' as const,provider:'SEB' as const});
+  expect(matchingSlots([free('2026-09-10'),free('2026-09-12'),free('2026-09-13')],options).map(slot=>[slot.date,slot.startTime,slot.endTime]))
+    .toEqual([['2026-09-10','07:00','09:00'],['2026-09-12','18:00','21:00']]);
+});
+it('cycles a day through the set windows and then off', () => {
+  expect([undefined,1,3].map(current=>nextWindow(current,windows))).toEqual([1,3,undefined]);
+  expect(nextWindow(undefined,[{start:'',end:''},{start:'10:00',end:'12:00'},{start:'',end:''}])).toBe(2);
+});
 it('does not scan without a selection and uses Vilnius calendar boundaries', () => {
-  expect(scanDatePlan({scan_dates:[]},now).dates).toEqual([]);
+  expect(scanDatePlan(days([]),now).dates).toEqual([]);
   expect(scanDateBounds(new Date('2026-09-09T22:30:00Z')).today).toBe('2026-09-10');
   expect(scanDateBounds(new Date('2026-08-31T12:00:00Z')).lastDate).toBe('2027-02-28');
 });
@@ -44,6 +62,10 @@ it('sends far dates to SEB only and skips Baltic Tennis when none are in its win
   bt.mockClear();
   expect((await manager.checkAll([far])).errors).toEqual([]);
   expect(bt).not.toHaveBeenCalled();
+  seb.mockClear();
+  await manager.checkAll([near],'BT');
+  expect(seb).not.toHaveBeenCalled();
+  expect(bt).toHaveBeenCalledWith([near]);
 });
 it('extends the existing booking check to a selected far date', async () => {
   vi.useFakeTimers();vi.setSystemTime(now);

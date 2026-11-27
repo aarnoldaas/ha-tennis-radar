@@ -1,7 +1,7 @@
 import type { FastifyInstance } from 'fastify';
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { dirname } from 'node:path';
-import type { AddonOptions } from './utils/config.js';
+import { providerEnabled, type AddonOptions } from './utils/config.js';
 import type { Booking, TimeSlot } from './providers/types.js';
 import { SebProvider } from './providers/seb.js';
 import { BalticTennisProvider } from './providers/baltic-tennis.js';
@@ -154,19 +154,19 @@ export class HoldService {
   }
 
   /**
-   * Hold the soonest matching court for the preferred session length, skipping days that
-   * already have a booking. Ties prefer SEB court 21 → 1, then Baltic Tennis. Returns undefined when nothing could be held.
+   * Hold the soonest matching court for the preferred session length, at venues with holding
+   * switched on, skipping days that already have a booking. Ties prefer SEB court 21 → 1, then Baltic Tennis. Returns undefined when nothing could be held.
    */
   async autoHold(matching: TimeSlot[]): Promise<Hold | undefined> {
     const options = this.getOptions();
-    if (!options.auto_hold || this.active || this.busy) return undefined;
+    if (this.active || this.busy) return undefined;
     const length = options.preferred_duration_minutes;
     const {bookings} = await this.bookings.get();
     // A day you already booked (at either venue) is done; don't hold a second court on it.
     const bookedDates = new Set(bookings.map(booking => booking.date));
     const now = venueDateTime(new Date(this.now()));
     const candidates = matching
-      .filter(slot => slot.status === 'available' && slot.durationMinutes >= length && (slot.provider === 'SEB' ? this.seb : this.bt))
+      .filter(slot => slot.status === 'available' && slot.durationMinutes >= length && providerEnabled(options, slot.provider).hold && (slot.provider === 'SEB' ? this.seb : this.bt))
       .map(slot => bookingSlot(slot, length))
       .filter(slot => !this.cooldown.has(slotKey(slot)) && !bookedDates.has(slot.date) && `${slot.date} ${slot.startTime}` > `${now.date} ${now.time}`)
       .sort((a, b) => a.date.localeCompare(b.date) || a.startTime.localeCompare(b.startTime)

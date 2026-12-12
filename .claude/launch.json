@@ -1,0 +1,31 @@
+{
+  "version": "0.0.1",
+  "configurations": [
+    {
+      "name": "dash-mock",
+      "runtimeExecutable": "node",
+      "runtimeArgs": [
+        "/private/tmp/claude-501/-Users-arnoldass--claude-spares-spare-WdboRT/e53fc42a-acf9-4659-965c-29c4390f3fa6/scratchpad/dash-e2e/mock.mjs"
+      ],
+      "port": 18901
+    },
+    {
+      "name": "tennis-radar-mock",
+      "runtimeExecutable": "bash",
+      "runtimeArgs": [
+        "-c",
+        "cd /Users/arnoldass/projects/ha-tennis-radar/tennis && SUPERVISOR_TOKEN=test-supervisor-token HOSTNAME=a0d7b954-tennis-radar APP_DIR=. DATA_DIR=/private/tmp/claude-501/-Users-arnoldass--claude-spares-spare-WdboRT/e53fc42a-acf9-4659-965c-29c4390f3fa6/scratchpad/dash-e2e/data exec node --require /private/tmp/claude-501/-Users-arnoldass--claude-spares-spare-WdboRT/e53fc42a-acf9-4659-965c-29c4390f3fa6/scratchpad/live/localhost-only.cjs --import /private/tmp/claude-501/-Users-arnoldass--claude-spares-spare-WdboRT/e53fc42a-acf9-4659-965c-29c4390f3fa6/scratchpad/dash-e2e/preload.mjs dist/bundle.cjs"
+      ],
+      "port": 8099
+    },
+    {
+      "name": "tennis-radar-live",
+      "runtimeExecutable": "bash",
+      "runtimeArgs": [
+        "-c",
+        "cd /Users/arnoldass/projects/ha-tennis-radar/tennis && APP_DIR=. DATA_DIR=/private/tmp/claude-501/-Users-arnoldass--claude-spares-spare-WdboRT/e53fc42a-acf9-4659-965c-29c4390f3fa6/scratchpad/live/data exec node --require /private/tmp/claude-501/-Users-arnoldass--claude-spares-spare-WdboRT/e53fc42a-acf9-4659-965c-29c4390f3fa6/scratchpad/live/localhost-only.cjs dist/bundle.cjs"
+      ],
+      "port": 8099
+    }
+  ]
+}

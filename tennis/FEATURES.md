@@ -9,7 +9,7 @@ This repository contains only the Tennis Radar add-on.
 - Runs as a standalone Home Assistant add-on (amd64, aarch64)
 - Web ingress on port 8099
 - Persistent data storage at `/data` inside the container
-- Supervisor API access for Home Assistant notifications
+- Supervisor API access for Home Assistant notifications and calendar sync (REST and WebSocket)
 - Build pipeline: esbuild bundles backend to `dist/bundle.cjs` and frontend to content-hashed `public/app-[HASH].{js,css}` assets; server discovers the hashed filenames at startup
 - Container dependency installation uses `--legacy-peer-deps` to bypass npm's automatic peer-resolution `edgesOut` crash. Required runtime peers are direct dependencies; test-runner peers are not needed for bundling. Local development installation keeps normal peer resolution.
 
@@ -19,7 +19,7 @@ This repository contains only the Tennis Radar add-on.
 - **Notification test** — Settings can send a test push to the saved device without court availability or booking actions, and displays HA acceptance or the delivery error.
 - **Per-venue scanning** — SEB Arena and Baltic Tennis each have their own **Scan** switch, **Hold matching courts** switch and **Check every (seconds)** interval (10–3600 s, default 60 s), and each runs its own scan loop. A venue with scanning off sends no availability requests (its login is still used for bookings and balances). Saving settings or retrying connections checks both venues immediately
 - **Multi-provider support** — query multiple tennis court systems simultaneously
-- **Date scanning** — check only explicitly selected dates, from tomorrow up to **6 months** ahead (SEB's booking horizon; its price list in the capture ran to 2027-06-01). Each selected day is checked on each venue's interval. No selection means no scanning; past and out-of-window dates are ignored. There is no automatic fallback and no separate future schedule or recurring weekdays (removed in 1.55.0; old `seb_future_*` settings are dropped on load)
+- **Date scanning** — check only explicitly selected dates, from **today** up to **6 months** ahead (SEB's booking horizon; its price list in the capture ran to 2027-06-01). Each selected day is checked on each venue's interval. No selection means no scanning; past and out-of-window dates are ignored. There is no automatic fallback and no separate future schedule or recurring weekdays (removed in 1.55.0; old `seb_future_*` settings are dropped on load)
 - **Shared booking cache** — the bookings page, auto-hold (overlap check), hold actions and reminders share one network refresh per hour, including simultaneous requests, covering all configured providers through the latest selected date. Failed lookups are also cached for an hour. Startup, settings changes, payments and cancellations refresh immediately. External bookings and cancellations may take up to one hour to appear.
 - **Booked days are not scanned** — a selected day you already have a court on (at either venue, from the booking cache) is skipped by both venues and shown in the calendar. It is scanned again once the booking is cancelled (immediately when cancelled in the add-on; within the hour when cancelled on the venue site). If the booking lookup fails, all selected days are scanned
 - **Baltic Tennis window** — Baltic Tennis only receives selected dates within the next **14 days**; later dates are checked at SEB only. A scan with no Baltic Tennis dates does not contact it.
@@ -28,6 +28,7 @@ This repository contains only the Tennis Radar add-on.
 - **Calendar boundary** — date selection uses Europe/Vilnius dates and a 6-calendar-month horizon, clamped to the last day of the target month.
 - **Time windows** — up to three windows (earliest start – latest finish, e.g. 17:00–21:00 and 07:00–09:00). Each selected day uses one window, and courts on that day must fit inside it. A day whose window is cleared is not scanned and is shown struck through. 1.57 settings move to window 1 (the old start/end), every old date on window 1, and the old hold switch and interval copied to both venues
 - **Duration filtering** — minimum booking duration (30–180 minutes)
+- **Today** — today can be selected (since 1.59.0). Only the part of its window from the next half hour (Europe/Vilnius) counts, so courts that already started are never alerted or held; once the window has passed, today finds nothing. Auto-hold also never holds a start time in the past
 - **Slot merging** — consecutive 30-minute slots merged into continuous blocks
 
 ## Providers
@@ -80,6 +81,15 @@ This repository contains only the Tennis Radar add-on.
 - **Error alerts** after 3 consecutive provider failures, once per outage; automatic retries continue
 - **Booking reminders** — automatic reminders at 168 hours (1 week), 72 hours (3 days) and 49 hours before each existing booking, using Europe/Vilnius time including daylight-saving changes. Bookings are fetched from providers every hour and cached in memory; a lightweight in-memory tick re-evaluates the cache every 30 minutes so threshold crossings fire promptly without re-hitting the network. Each `(booking, threshold)` fires at most once with state persisted to `/data/booking-reminders.json` so restarts don't resend. If the addon comes online late, only the most-imminent applicable threshold fires.
 
+## Calendar Sync
+
+- **Bookings in a calendar** — Settings → **Calendar** picks a Home Assistant calendar entity (`calendar_entity`, empty = off). The add-on keeps one event per upcoming booking at either venue in it. To see bookings in **Google Calendar**, add HA's Google Calendar integration with read-write access and pick that calendar (a separate "Tennis" Google calendar is recommended). Any HA calendar that can create events works, such as Local Calendar
+- **Events** — title "🎾 Tennis · <court>", location "<venue>, Vilnius", start and end with the Europe/Vilnius offset (daylight saving included), and a description with venue, time, length, price and a marker `[tennis-radar:<provider|court|date|time>]`
+- **When** — after every booking cache refresh: hourly, at startup, after saving settings, and right after paying or cancelling in the add-on. Bookings made or cancelled on a venue site appear within the hour
+- **Adding** — via the `calendar.create_event` service. Events are listed with `GET /api/calendars/<entity>` and matched by marker, so a restart never duplicates. Calendars such as Google in HA may list a new event only after their own refresh, so each created booking is also remembered for 3 hours in `/data/calendar-sync.json`
+- **Removing** — over the WebSocket API (`calendar/event/delete`, which HA offers only there). Only events carrying the marker are removed — never your own events — and only when: the booking is gone from a venue whose bookings were read successfully (a failed lookup removes nothing), the booking has not started, and its date is within the booking lookup range (at least 5 months ahead, and every selected day). Extra copies of one booking are removed too. If the calendar cannot delete events, the problem is shown in Settings and the event stays
+- **Status** — Settings shows how many upcoming bookings are in the calendar, when it last synced, how many events were added and removed, and any errors (calendar missing, no write access, delete refused)
+
 ## Web UI
 
 Single-page application with persistent sidebar (desktop, 220px) and bottom tab bar (mobile). Forest-green dark theme, lime accents, DM Sans typography, and tabular numeric data. Responsive court illustration and accessible navigation with visible connection status.
@@ -102,8 +112,9 @@ Navigation: **Tennis Radar** (Find a court, My bookings) + **Settings**. On phon
 
 ### Settings Screen
 - **01 / What times suit you?** — three numbered, colour-coded time windows (start, finish, Clear) with inline validation (both times, start before end; at least one window), and the minimum session length
-- **02 / Which days?** — a month calendar (one month on phones, two side by side on wider screens, with month navigation) from tomorrow up to 6 months ahead. Each tap moves a day to its next window: off → 1 → 2 → 3 → off, skipping windows that are not set. Days show their window colour and number; a legend lists the windows. Days you already have a court on get a yellow dot (and a striped fill when selected), with the booking in the tooltip and screen-reader label. Days beyond the Baltic Tennis window have a dashed border. Selected days appear as removable chips with their window times ("booked" when skipped). Summary of days scanned and skipped, Clear all, and a load hint for many days
+- **02 / Which days?** — a month calendar (one month on phones, two side by side on wider screens, with month navigation) from today up to 6 months ahead. Each tap moves a day to its next window: off → 1 → 2 → 3 → off, skipping windows that are not set. Days show their window colour and number; a legend lists the windows. Days you already have a court on get a yellow dot (and a striped fill when selected), with the booking in the tooltip and screen-reader label. Days beyond the Baltic Tennis window have a dashed border. Selected days appear as removable chips with their window times ("booked" when skipped). Summary of days scanned and skipped, Clear all, and a load hint for many days
 - **Provider cards** — SEB Arena and Baltic Tennis, each with a **Scan** switch in the header, **Hold matching courts** and **Check every (seconds)** (disabled while scanning is off), and the credential fields (always shown, since bookings and balances use them)
+- **Calendar** — picker of Home Assistant calendar entities (text field when they cannot be listed), Google Calendar setup guidance, and the last sync result
 - **Notifications** — mobile notification device guidance and a test push
 - **Advanced options** — collapsible debug logging toggle
 - Persistent draft when changing app tabs, discard action, disabled unchanged saves, loading/retry feedback, and reload/close warning for unsaved edits
@@ -132,7 +143,8 @@ Navigation: **Tennis Radar** (Find a court, My bookings) + **Settings**. On phon
 
 ## API Endpoints
 
-- `GET /api/status` — per-venue scan status (`scanStatus.SEB`, `scanStatus.BT`), scan plan (`selected`, `dates`, `btDates`, `booked`), available slots, provider stats, config warnings
+- `GET /api/status` — per-venue scan status (`scanStatus.SEB`, `scanStatus.BT`), scan plan (`selected`, `dates`, `btDates`, `booked`), available slots, provider stats, config warnings, last calendar sync (`calendarSync`)
+- `GET /api/calendars` — Home Assistant calendar entities (`entity_id`, `name`) for the calendar picker
 - `GET /api/bookings` — user's existing court bookings from all providers
 - `GET /api/config`, `POST /api/config` — read/update configuration
 - `POST /api/resume` — re-enable disabled providers

@@ -32,7 +32,7 @@ export function scanDateBounds(now = new Date(), months = SCAN_HORIZON_MONTHS) {
 }
 
 /**
- * Which selected days are scanned. `selected` are days from tomorrow through the horizon whose
+ * Which selected days are scanned. `selected` are days from today through the horizon whose
  * window is set; `dates` leaves out days you already have a court on (`booked`). Baltic Tennis
  * only gets `btDates`, the scanned days inside its booking window.
  */
@@ -40,7 +40,7 @@ export function scanDatePlan(options: {scan_days: Record<string, number>; scan_w
   const bounds = scanDateBounds(now);
   const booked = new Set(bookedDates);
   const selected = Object.keys(options.scan_days)
-    .filter(date => date >= bounds.tomorrow && date <= bounds.lastDate && windowForDate(options, date)).sort();
+    .filter(date => date >= bounds.today && date <= bounds.lastDate && windowForDate(options, date)).sort();
   const dates = selected.filter(date => !booked.has(date));
   return {
     selected,

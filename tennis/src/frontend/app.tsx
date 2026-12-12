@@ -50,6 +50,7 @@ interface Config {
   scan_days: Record<string, number>;
   preferred_duration_minutes: number;
   notify_device: string;
+  calendar_entity: string;
   seb_enabled: boolean;
   seb_auto_hold: boolean;
   seb_poll_interval_seconds: number;
@@ -309,7 +310,9 @@ function ProviderScanControls({hold, interval, scanning, onHold, onInterval}: {
   );
 }
 
-function SettingsPanel({ onSaved }: { onSaved: () => void }) {
+interface CalendarSyncStatus { entityId: string; at: string; created: number; deleted: number; inCalendar: number; errors: string[] }
+
+function SettingsPanel({ onSaved, calendarSync }: { onSaved: () => void; calendarSync: CalendarSyncStatus | null }) {
   const [config, setConfig] = useState<Config | null>(null);
   const [saved, setSaved] = useState<Config | null>(null);
   const [saving, setSaving] = useState(false);
@@ -343,6 +346,15 @@ function SettingsPanel({ onSaved }: { onSaved: () => void }) {
       }
       setBooked(map);
     }).catch(() => undefined);
+  }, []);
+  const [calendars, setCalendars] = useState<{entity_id: string; name: string}[] | null>(null);
+  const [calendarsError, setCalendarsError] = useState<string | null>(null);
+  useEffect(() => {
+    fetch(`${BASE}/api/calendars`).then(async res => {
+      const result = await res.json();
+      if (!res.ok) throw new Error(result.error || `HTTP ${res.status}`);
+      setCalendars(result);
+    }).catch(error => setCalendarsError(error instanceof Error ? error.message : 'Calendars could not be listed'));
   }, []);
   const windowError = (window: ScanWindow) => (window.start || window.end) && !isConfiguredWindow(window) ? 'Set both times, start before end.' : undefined;
   const invalidTime = !!config && (config.scan_windows.some(window => !!windowError(window)) || !config.scan_windows.some(isConfiguredWindow));
@@ -402,7 +414,7 @@ function SettingsPanel({ onSaved }: { onSaved: () => void }) {
           <Text fw={600} size="sm">02 / Which days?</Text>
         </Card.Section>
         <Card.Section inheritPadding py="md">
-          <Text size="xs" c="dimmed" mb="sm">Pick any day from tomorrow up to about six months ahead (SEB's booking horizon). Each venue checks the selected days on its own interval.</Text>
+          <Text size="xs" c="dimmed" mb="sm">Pick any day from today up to about six months ahead (SEB's booking horizon). Today only looks for times that have not started yet. Each venue checks the selected days on its own interval.</Text>
           <ScanDatePicker value={config.scan_days ?? {}} windows={config.scan_windows} booked={booked} onChange={days => update('scan_days', days)} />
         </Card.Section>
       </Card>
@@ -494,6 +506,49 @@ function SettingsPanel({ onSaved }: { onSaved: () => void }) {
             </SimpleGrid>
             <Text size="xs" c="dimmed" mt="xs">Baltic Tennis is checked for the next 14 days only.</Text>
           </Card.Section>
+      </Card>
+
+      <Card withBorder radius="md">
+        <Text fw={600} mb={4}>Calendar</Text>
+        <Text size="xs" c="dimmed" mb="md">
+          Add your bookings to a Home Assistant calendar. To see them in Google Calendar, add the Google Calendar integration in Home Assistant with read-write access and pick that calendar here
+          (a separate “Tennis” calendar in Google keeps them apart). Events are added within the hour, or right after you book here, and removed when a booking is cancelled.
+        </Text>
+        {calendars && calendars.length > 0 ? (
+          <Select
+            maw={420}
+            label="Calendar"
+            placeholder="Off — don't add bookings to a calendar"
+            data={[
+              ...calendars.map(calendar => ({value: calendar.entity_id, label: `${calendar.name} (${calendar.entity_id})`})),
+              ...(config.calendar_entity && !calendars.some(calendar => calendar.entity_id === config.calendar_entity)
+                ? [{value: config.calendar_entity, label: `${config.calendar_entity} (not found)`}] : []),
+            ]}
+            value={config.calendar_entity || null}
+            onChange={value => update('calendar_entity', value ?? '')}
+            clearable
+            searchable
+            size="sm"
+          />
+        ) : (
+          <TextInput
+            maw={420}
+            label="Calendar entity"
+            placeholder="calendar.tennis"
+            description={calendarsError ? `Calendars could not be listed (${calendarsError}). Type the entity ID.` : calendars ? 'No calendars found in Home Assistant. Add the Google Calendar integration first.' : undefined}
+            value={config.calendar_entity}
+            onChange={e => update('calendar_entity', e.currentTarget.value.trim())}
+            size="sm"
+          />
+        )}
+        {config.calendar_entity && calendarSync && calendarSync.entityId === saved?.calendar_entity && (
+          <Alert mt="sm" color={calendarSync.errors.length ? 'red' : 'green'} title={calendarSync.errors.length ? 'Calendar sync problem' : undefined}>
+            {calendarSync.errors.length
+              ? calendarSync.errors.slice(0, 3).join(' · ')
+              : `${calendarSync.inCalendar} upcoming booking${calendarSync.inCalendar === 1 ? '' : 's'} in your calendar.`}
+            <Text size="xs" c="dimmed" mt={4}>Last synced {new Date(calendarSync.at).toLocaleString('en-GB')}{calendarSync.created || calendarSync.deleted ? ` · added ${calendarSync.created}, removed ${calendarSync.deleted}` : ''}.</Text>
+          </Alert>
+        )}
       </Card>
 
       <Card withBorder radius="md">
@@ -738,7 +793,7 @@ function App() {
           {error && <Alert color="red" title="Cannot reach your radar" mb="md">{status ? 'Showing the last received results. They may be out of date.' : 'Check your connection. We will keep trying automatically.'}<Button variant="light" color="red" size="xs" ml="sm" onClick={refresh}>Try again</Button></Alert>}
           {resumeError && <Alert color="red" mb="md">Could not retry connections. Please try again.</Alert>}
           {renderContent()}
-          <div hidden={page !== 'settings'}><SettingsPanel onSaved={refresh} /></div>
+          <div hidden={page !== 'settings'}><SettingsPanel onSaved={refresh} calendarSync={status?.calendarSync ?? null} /></div>
         </main>
       </div>
 

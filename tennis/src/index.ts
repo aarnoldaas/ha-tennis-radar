@@ -7,7 +7,8 @@ import { HomeAssistantNotifier } from './notifications.js';
 import { BookingReminderManager } from './booking-reminders.js';
 import { HoldService, confirmPagePath } from './holds.js';
 import { matchingSlots } from './providers/matching.js';
-import { scanDatePlan } from './utils/scan-dates.js';
+import { scanDatePlan, scanDateBounds } from './utils/scan-dates.js';
+import { CalendarSync, HomeAssistantCalendarApi } from './calendar-sync.js';
 import type { Booking, TimeSlot } from './providers/types.js';
 import type { ProviderErrorInfo } from './providers/manager.js';
 
@@ -32,6 +33,8 @@ if (configWarnings.length > 0) {
 
 const notifier = new HomeAssistantNotifier();
 const reminderManager = new BookingReminderManager();
+const calendarApi = new HomeAssistantCalendarApi();
+const calendarSync = new CalendarSync(calendarApi);
 let providerManager = new CourtProviderManager(options);
 function createBookingCache(): BookingCache {
   const manager = providerManager;
@@ -81,10 +84,23 @@ async function refetchBookingsAndTick(): Promise<void> {
     cachedBookings = bookings;
     cachedBookingsAt = new Date();
     console.log(`[BookingReminders] Cached ${bookings.length} booking(s) at ${cachedBookingsAt.toISOString()}`);
+    void syncCalendar();
   } catch (err) {
     console.error('[BookingReminders] Fetch failed (keeping previous cache):', err);
   }
   await tickBookingReminders();
+}
+
+/** Mirror upcoming bookings into the chosen Home Assistant calendar (e.g. one linked to Google Calendar). */
+async function syncCalendar(): Promise<void> {
+  const entityId = options.calendar_entity.trim();
+  if (!entityId) return;
+  const {bookings, fetched = []} = await bookingCache.get();
+  // The booking lookup covers at least five months ahead, and every selected day.
+  const fiveMonths = scanDateBounds(new Date(), 5).lastDate;
+  const latestSelected = scanDatePlan(options).selected.at(-1) ?? '';
+  await calendarSync.sync(entityId, bookings, fetched, latestSelected > fiveMonths ? latestSelected : fiveMonths)
+    .catch(error => console.error('[CalendarSync] Sync failed:', error));
 }
 
 let bookingFetchTimer: ReturnType<typeof setInterval> | null = null;
@@ -230,6 +246,8 @@ createServer({
     await notifier.sendMobilePush(options.notify_device, 'Tennis Radar test', 'Phone notifications are working. Court alerts are sent when selected dates have matching availability.');
   },
   getOptions: () => options,
+  getCalendarSync: () => options.calendar_entity.trim() && calendarSync.status?.entityId === options.calendar_entity.trim() ? calendarSync.status : null,
+  listCalendars: () => calendarApi.listCalendars(),
   onConfigChange,
   onResumeProviders,
   fetchBookings: () => bookingCache.get(),

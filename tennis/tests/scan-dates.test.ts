@@ -11,11 +11,20 @@ afterEach(()=>{vi.useRealTimers();vi.restoreAllMocks();vi.unstubAllGlobals();});
 
 const windows=[{start:'07:00',end:'09:00'},{start:'',end:''},{start:'18:00',end:'21:00'}];
 const days=(dates:string[],window=1)=>({scan_windows:windows,scan_days:Object.fromEntries(dates.map(date=>[date,window]))});
-it('scans only selected dates from tomorrow up to six months ahead', () => {
-  const plan=scanDatePlan(days(['2026-09-01','2026-09-09','2026-09-10','2026-09-23','2026-09-23','2026-11-20','2027-03-09','2027-03-10']),now);
-  expect(plan.dates).toEqual(['2026-09-10','2026-09-23','2026-11-20','2027-03-09']);
+it('scans only selected dates from today up to six months ahead', () => {
+  const plan=scanDatePlan(days(['2026-09-01','2026-09-08','2026-09-09','2026-09-10','2026-09-23','2026-09-23','2026-11-20','2027-03-09','2027-03-10']),now);
+  expect(plan.dates).toEqual(['2026-09-09','2026-09-10','2026-09-23','2026-11-20','2027-03-09']);
   expect(plan.lastDate).toBe('2027-03-09');
-  expect(plan.btDates).toEqual(['2026-09-10','2026-09-23']);
+  expect(plan.btDates).toEqual(['2026-09-09','2026-09-10','2026-09-23']);
+});
+it('offers only times that have not started yet today', () => {
+  const options={...loadOptions(),preferred_duration_minutes:60,scan_windows:[{start:'08:00',end:'22:00'},{start:'',end:''},{start:'',end:''}],scan_days:{'2026-09-09':1,'2026-09-10':1}};
+  const free=(date:string)=>({courtId:'1',courtName:'SEB 01',date,startTime:'08:00',endTime:'22:00',durationMinutes:840,status:'available' as const,provider:'SEB' as const});
+  // 15:10 in Vilnius (UTC+3): today starts at the next half hour; tomorrow is untouched.
+  expect(matchingSlots([free('2026-09-09'),free('2026-09-10')],options,new Date('2026-09-09T12:10:00Z')).map(slot=>[slot.date,slot.startTime,slot.endTime]))
+    .toEqual([['2026-09-09','15:30','22:00'],['2026-09-10','08:00','22:00']]);
+  expect(matchingSlots([free('2026-09-09')],options,new Date('2026-09-09T11:59:00Z'))[0].startTime).toBe('15:00');
+  expect(matchingSlots([free('2026-09-09')],options,new Date('2026-09-09T18:30:00Z'))).toEqual([]);
 });
 it('skips days you already have a court on and days whose window is not set', () => {
   const plan=scanDatePlan({scan_windows:windows,scan_days:{'2026-09-10':1,'2026-09-11':2,'2026-09-12':3,'2026-09-13':1}},now,['2026-09-13','2026-10-01']);

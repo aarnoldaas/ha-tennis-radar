@@ -30,7 +30,7 @@ export function nextWindow(current: number | undefined, windows: ScanWindow[]): 
 }
 
 /**
- * Month calendar from tomorrow through the scan horizon (about six months). Each tap moves a day
+ * Month calendar from today through the scan horizon (about six months). Each tap moves a day
  * to its next time window. Days you already have a court on are marked and not scanned.
  */
 export function ScanDatePicker({value, windows, booked, onChange}: {
@@ -41,11 +41,11 @@ export function ScanDatePicker({value, windows, booked, onChange}: {
   onChange: (days: Record<string, number>) => void;
 }) {
   const bounds = useMemo(() => scanDateBounds(), []);
-  const firstMonth = monthKey(bounds.tomorrow);
+  const firstMonth = monthKey(bounds.today);
   const lastMonth = monthKey(bounds.lastDate);
   const [month, setMonth] = useState(firstMonth);
   const selectedDates = Object.keys(value).sort();
-  const active = selectedDates.filter(date => date >= bounds.tomorrow && date <= bounds.lastDate);
+  const active = selectedDates.filter(date => date >= bounds.today && date <= bounds.lastDate);
   const expired = selectedDates.length - active.length;
   const unset = active.filter(date => !isConfiguredWindow(windows[value[date] - 1]));
   const bookedSelected = active.filter(date => booked.has(date));
@@ -79,7 +79,7 @@ export function ScanDatePicker({value, windows, booked, onChange}: {
               {WEEKDAYS.map(day => <span key={day} className="dp-weekday">{day.slice(0, 2)}</span>)}
               {monthDays(key).map((date, index) => {
                 if (!date) return <span key={`blank-${index}`} />;
-                const inRange = date >= bounds.tomorrow && date <= bounds.lastDate;
+                const inRange = date >= bounds.today && date <= bounds.lastDate;
                 const number = value[date];
                 const window = number ? windows[number - 1] : undefined;
                 const bookedText = booked.get(date);

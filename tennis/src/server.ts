@@ -45,7 +45,7 @@ function findAsset(dir: string, base: string, ext: string): string {
   return match || `${base}.${ext}`;
 }
 
-export function createServer(options: { getScanStatus?: () => unknown; getBookedDates?: () => Promise<string[]>; testNotification?: () => Promise<void>; port: number; getOptions: () => AddonOptions; onConfigChange: (opts: AddonOptions) => void; onResumeProviders: () => void; fetchBookings: () => Promise<{ bookings: any[]; errors: string[] }>; holds?: HoldService }) {
+export function createServer(options: { getCalendarSync?: () => unknown; listCalendars?: () => Promise<{entity_id: string; name: string}[]>; getScanStatus?: () => unknown; getBookedDates?: () => Promise<string[]>; testNotification?: () => Promise<void>; port: number; getOptions: () => AddonOptions; onConfigChange: (opts: AddonOptions) => void; onResumeProviders: () => void; fetchBookings: () => Promise<{ bookings: any[]; errors: string[] }>; holds?: HoldService }) {
   const app = Fastify({ logger: true });
   const appDir = resolve(process.env.APP_DIR || '/app');
   const publicDir = join(appDir, 'public');
@@ -100,6 +100,7 @@ export function createServer(options: { getScanStatus?: () => unknown; getBooked
       providerErrors: globalState.providerErrors,
       disabledProviders: globalState.disabledProviders,
       activeHold: options.holds?.active ?? null,
+      calendarSync: options.getCalendarSync?.() ?? null,
       availableSlots: matchingSlots(globalState.latestResults, opts),
     };
   });
@@ -111,6 +112,15 @@ export function createServer(options: { getScanStatus?: () => unknown; getBooked
       return {success: true};
     } catch (error) {
       return reply.code(502).send({error: error instanceof Error ? error.message : 'Notification delivery failed.'});
+    }
+  });
+
+  // API: Home Assistant calendar entities for the calendar sync picker
+  app.get('/api/calendars', async (_request, reply) => {
+    try {
+      return await options.listCalendars?.() ?? [];
+    } catch (error) {
+      return reply.code(502).send({error: error instanceof Error ? error.message : 'Calendars could not be listed.'});
     }
   });
 

@@ -12,6 +12,8 @@ export interface AddonOptions {
   scan_days: Record<string, number>;
   preferred_duration_minutes: number;
   notify_device: string;
+  /** Home Assistant calendar entity (e.g. calendar.tennis) that mirrors your bookings. Empty: off. */
+  calendar_entity: string;
   /** SEB: scan for courts, hold matches automatically, and how often to check. */
   seb_enabled: boolean;
   seb_auto_hold: boolean;
@@ -38,6 +40,7 @@ const DEFAULTS: AddonOptions = {
   scan_days: {},
   preferred_duration_minutes: 60,
   notify_device: '',
+  calendar_entity: '',
   seb_enabled: true,
   seb_auto_hold: true,
   seb_poll_interval_seconds: DEFAULT_INTERVAL_SECONDS,
@@ -169,6 +172,10 @@ export function validateConfig(opts: AddonOptions): ConfigWarning[] {
 
   if (!opts.notify_device.trim()) {
     warnings.push({ field: 'notify_device', message: 'No mobile notification device configured — alerts appear only in the Home Assistant notification panel' });
+  }
+
+  if (opts.calendar_entity.trim() && !/^calendar\.[a-z0-9_]+$/.test(opts.calendar_entity.trim())) {
+    warnings.push({ field: 'calendar_entity', message: 'Calendar sync needs a calendar entity such as calendar.tennis' });
   }
 
   for (const [field, name] of [['seb_poll_interval_seconds', 'SEB Arena'], ['baltic_tennis_poll_interval_seconds', 'Baltic Tennis']] as const) {

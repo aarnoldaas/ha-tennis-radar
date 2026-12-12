@@ -76,7 +76,9 @@ describe('auto-hold', () => {
     expect(add).toHaveBeenCalledTimes(2);
   });
   it('re-reads the SEB cart until the total appears, and fills a missing price later', async () => {
+    // Real timers for the re-read delays, but keep the test's date so its court is not in the past.
     vi.useRealTimers();
+    vi.useFakeTimers({now: NOW, toFake: ['Date']});
     const {holds} = setup();
     const empty = {code: 'CART1', expiresAt: '', serverNow: '', expiresInSeconds: 600, totalEur: NaN, rows: []};
     const full = {...empty, totalEur: 63, rows: [{courtId: '147', from: '', till: '', priceEur: 63}]};

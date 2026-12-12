@@ -119,15 +119,18 @@ export class CourtProviderManager {
     console.log(`[ProviderManager] Resumed all providers`);
   }
 
-  async fetchBookings(throughDate?: string): Promise<{ bookings: Booking[]; errors: string[] }> {
+  /** `fetched` lists the venues whose bookings were read successfully (others failed or have no login). */
+  async fetchBookings(throughDate?: string): Promise<{ bookings: Booking[]; errors: string[]; fetched: Booking['provider'][] }> {
     const allBookings: Booking[] = [];
     const errors: string[] = [];
+    const fetched: Booking['provider'][] = [];
 
     for (const provider of this.providers) {
       if (!provider.getBookings) continue;
       try {
         const bookings = await provider.getBookings(throughDate);
         allBookings.push(...bookings);
+        fetched.push(provider.key);
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
         console.error(`[ProviderManager] ${provider.name} bookings failed:`, msg);
@@ -137,7 +140,7 @@ export class CourtProviderManager {
 
     const merged = mergeConsecutiveBookings(allBookings);
     merged.sort((a, b) => a.date.localeCompare(b.date) || a.startTime.localeCompare(b.startTime));
-    return { bookings: merged, errors };
+    return { bookings: merged, errors, fetched };
   }
 
   get disabledProviderNames(): string[] {
